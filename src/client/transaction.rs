@@ -1422,8 +1422,7 @@ where
         };
         record_server_write_idle_timeout(cause);
         error!(
-            "[{}@{} #c{}] backend write made no progress for {:?} pid={} cause={} sent={}/{} bytes",
-            self.username,
+            "[{} #c{}] backend write made no progress for {:?} pid={} cause={} sent={}/{} bytes",
             self.pool_name,
             self.connection_id,
             server.write_idle_timeout.unwrap_or_default(),
