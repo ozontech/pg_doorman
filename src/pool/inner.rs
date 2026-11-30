@@ -26,6 +26,7 @@ use super::ServerPool;
 use crate::server::Server;
 
 const MAX_FAST_RETRY: i32 = 10;
+const SEMAPHORE_POLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Fallback wake interval for tasks queued behind the bounded burst limiter.
 /// Used as a safety net in case neither a direct-handoff delivery nor
@@ -1201,6 +1202,30 @@ impl Pool {
             }
 
             let non_blocking = timeouts.wait.is_some_and(|t| t.as_nanos() == 0);
+            if !non_blocking && current_worker_id().is_some() {
+                let wait_started = tokio::time::Instant::now();
+                // A shared blocking Semaphore queue can stall all current-thread workers.
+                loop {
+                    match self.inner.semaphore.try_acquire() {
+                        Ok(permit) => return Ok(permit),
+                        Err(TryAcquireError::Closed) => return Err(PoolError::Closed),
+                        Err(TryAcquireError::NoPermits) => {}
+                    }
+                    if timeouts
+                        .wait
+                        .is_some_and(|duration| wait_started.elapsed() >= duration)
+                    {
+                        return Err(PoolError::Timeout(TimeoutType::Wait));
+                    }
+                    if wait_started.elapsed() >= SEMAPHORE_POLL_BUDGET {
+                        break;
+                    }
+                    for _ in 0..4 {
+                        std::hint::spin_loop();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
             return if non_blocking {
                 self.inner.semaphore.try_acquire().map_err(|e| match e {
                     TryAcquireError::Closed => PoolError::Closed,
