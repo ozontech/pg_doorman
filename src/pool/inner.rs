@@ -35,6 +35,8 @@ const BURST_BACKOFF: std::time::Duration = std::time::Duration::from_millis(5);
 
 // quantum_wait_timeout is unset: local idle grace = max(0, 1s) / 2.
 const LOCAL_IDLE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+/// Cross-worker takeover needs another full grace in the mature global queue.
+const GLOBAL_IDLE_MIN_AGE: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// Internal object wrapper with metrics.
 /// The `coordinator_permit` is held for the entire lifetime of the connection:
@@ -1263,11 +1265,28 @@ impl Pool {
         // Skip anticipation — creating a new connection is cheaper.
         // Disabled when a coordinator is configured: anticipation acts as
         // a natural throttle preventing one pool from grabbing all permits.
-        let capacity_deficit = self.inner.coordinator.is_none() && {
+        let (capacity_deficit, stale_global_idle) = {
             let slots = self.inner.slots.lock();
-            slots.idle_len() == 0 && slots.size < slots.max_size
+            let no_local_idle =
+                current_worker_id().is_some_and(|worker_id| slots.local_idle[worker_id].is_empty());
+            let stale_global_idle = no_local_idle
+                && slots
+                    .vec
+                    .front()
+                    .is_some_and(|inner| inner.metrics.last_used() >= GLOBAL_IDLE_MIN_AGE);
+            (
+                self.inner.coordinator.is_none()
+                    && slots.idle_len() == 0
+                    && slots.size < slots.max_size,
+                stale_global_idle,
+            )
         };
-
+        // Do not let continuous local handoffs strand mature global idle forever.
+        if stale_global_idle {
+            if let RecycleOutcome::Reused(inner) = self.inner.try_recycle_global(timeouts).await {
+                return Some(*inner);
+            }
+        }
         // Direct handoff via oneshot channel.
         if !capacity_deficit && !non_blocking {
             let total_budget = match timeouts.wait {
