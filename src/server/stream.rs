@@ -3,10 +3,11 @@ use std::time::Instant;
 
 use crate::config::tls::ServerTlsConfig;
 use crate::errors::Error;
-use crate::messages::{configure_tcp_socket, configure_unix_socket, ssl_request};
+use crate::messages::{configure_tcp_socket, configure_unix_socket, ssl_request, MAX_MESSAGE_SIZE};
 
+use bytes::BytesMut;
 use pin_project_lite::pin_project;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, BufReader, BufWriter, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_native_tls::TlsStream;
 
@@ -316,6 +317,238 @@ fn is_fd_exhaustion_io(_err: &io::Error) -> bool {
     false
 }
 
+/// Pure wire-header classifier for buffered backend bytes during non-blocking
+/// pipeline probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameProbe {
+    /// Complete frame (`1 + msg_len` bytes) is buffered and ready to read without blocking.
+    Ready,
+    /// Partial header or frame (`< target` bytes) is buffered; continue polling the socket
+    /// until `target` bytes arrive or `StreamInner` returns `Poll::Pending`.
+    NeedMore(usize),
+    /// Valid header for a large streaming message (`'D'`/`'d'`/`'V'` above `prefetch_cap`);
+    /// leave untouched until `Flush`/`Sync` invokes `server.recv()` streaming.
+    LargeStreaming,
+    /// Malformed frame length (`< 4` or `> MAX_MESSAGE_SIZE`).
+    InvalidLength(i32),
+}
+
+pub(crate) fn inspect_buffered_frame(buf: &[u8], prefetch_cap: usize) -> FrameProbe {
+    if buf.len() < 5 {
+        return FrameProbe::NeedMore(5);
+    }
+    let code = buf[0] as char;
+    let msg_len = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    if !(4..=MAX_MESSAGE_SIZE).contains(&msg_len) {
+        return FrameProbe::InvalidLength(msg_len);
+    }
+    let frame_len = 1 + (msg_len as usize);
+    if buf.len() >= frame_len {
+        return FrameProbe::Ready;
+    }
+    if prefetch_cap > 0 && (msg_len as usize) > prefetch_cap && matches!(code, 'D' | 'd' | 'V') {
+        return FrameProbe::LargeStreaming;
+    }
+    FrameProbe::NeedMore(frame_len)
+}
+
+/// Result of non-blockingly probing [`ServerStream`] for a complete backend frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    /// At least one complete frame is buffered and ready to consume without blocking.
+    Ready,
+    /// A partial frame is buffered in `prefetch` and the inner socket hit `WouldBlock`
+    /// (`Poll::Pending`), clearing readiness so `server_readable()` wakes when more bytes arrive.
+    PartialWouldBlock,
+    /// Header of a large streaming frame (`> prefetch_cap`) is buffered; defer to `recv()`.
+    LargeStreaming,
+    /// Malformed frame length (`< 4` or `> MAX_MESSAGE_SIZE`).
+    InvalidLength(i32),
+    /// Backend closed the connection (`EOF` at frame boundary or mid-frame).
+    Closed,
+}
+
+/// Buffered server stream with non-blocking frame-prefetch capability for
+/// extended-query pipelining.
+///
+/// `tokio::io::BufStream` alone stops polling the inner socket once its internal
+/// 8 KiB buffer holds at least 1 byte (`pos < cap`). When PostgreSQL flushes its
+/// 8 KiB `PqSendBuffer` mid-frame (`pqcomm.c:1285-1315`), draining `BufStream`'s
+/// slice into `prefetch` and polling `StreamInner` until `Poll::Pending`:
+/// 1. clears Tokio's socket readiness (`WouldBlock`) so `server_readable()` does
+///    not spin while waiting for the rest of the frame, and
+/// 2. keeps `server_readable()` active so if PostgreSQL subsequently flushes the
+///    remainder of the frame plus an `ErrorResponse` without waiting for client
+///    `Sync`, `recv_available()` resumes immediately instead of deadlocking.
+#[derive(Debug)]
+pub(crate) struct ServerStream {
+    inner: BufReader<BufWriter<StreamInner>>,
+    prefetch: BytesMut,
+}
+
+impl ServerStream {
+    pub(crate) fn new(stream: StreamInner) -> Self {
+        Self {
+            inner: BufReader::new(BufWriter::new(stream)),
+            prefetch: BytesMut::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_ref(&self) -> &StreamInner {
+        self.inner.get_ref().get_ref()
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self) -> &mut StreamInner {
+        self.inner.get_mut().get_mut()
+    }
+
+    #[inline]
+    pub(crate) fn has_buffered_read_data(&self) -> bool {
+        !self.prefetch.is_empty() || !self.inner.buffer().is_empty()
+    }
+
+    /// Non-blockingly check/top-up buffered read bytes until either a complete frame
+    /// (or terminal error/EOF/large-streaming header) is buffered, or the underlying
+    /// `StreamInner` returns `Poll::Pending` (`WouldBlock`).
+    pub(crate) fn poll_probe_frame(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        prefetch_cap: usize,
+    ) -> std::task::Poll<io::Result<ProbeOutcome>> {
+        if self.prefetch.is_empty() {
+            if !self.inner.buffer().is_empty() {
+                match inspect_buffered_frame(self.inner.buffer(), prefetch_cap) {
+                    FrameProbe::Ready => return std::task::Poll::Ready(Ok(ProbeOutcome::Ready)),
+                    FrameProbe::InvalidLength(len) => {
+                        return std::task::Poll::Ready(Ok(ProbeOutcome::InvalidLength(len)));
+                    }
+                    FrameProbe::LargeStreaming => {
+                        return std::task::Poll::Ready(Ok(ProbeOutcome::LargeStreaming));
+                    }
+                    FrameProbe::NeedMore(_) => {
+                        let n = self.inner.buffer().len();
+                        self.prefetch.extend_from_slice(self.inner.buffer());
+                        std::pin::Pin::new(&mut self.inner).consume(n);
+                    }
+                }
+            } else {
+                match std::pin::Pin::new(&mut self.inner).poll_fill_buf(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+                    std::task::Poll::Ready(Ok(&[])) => {
+                        return std::task::Poll::Ready(Ok(ProbeOutcome::Closed));
+                    }
+                    std::task::Poll::Ready(Ok(buf)) => {
+                        match inspect_buffered_frame(buf, prefetch_cap) {
+                            FrameProbe::Ready => {
+                                return std::task::Poll::Ready(Ok(ProbeOutcome::Ready));
+                            }
+                            FrameProbe::InvalidLength(len) => {
+                                return std::task::Poll::Ready(Ok(ProbeOutcome::InvalidLength(
+                                    len,
+                                )));
+                            }
+                            FrameProbe::LargeStreaming => {
+                                return std::task::Poll::Ready(Ok(ProbeOutcome::LargeStreaming));
+                            }
+                            FrameProbe::NeedMore(_) => {
+                                let n = buf.len();
+                                self.prefetch.extend_from_slice(buf);
+                                std::pin::Pin::new(&mut self.inner).consume(n);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !self.inner.buffer().is_empty() {
+            let n = self.inner.buffer().len();
+            self.prefetch.extend_from_slice(self.inner.buffer());
+            std::pin::Pin::new(&mut self.inner).consume(n);
+        }
+
+        loop {
+            match inspect_buffered_frame(&self.prefetch, prefetch_cap) {
+                FrameProbe::Ready => return std::task::Poll::Ready(Ok(ProbeOutcome::Ready)),
+                FrameProbe::InvalidLength(len) => {
+                    return std::task::Poll::Ready(Ok(ProbeOutcome::InvalidLength(len)));
+                }
+                FrameProbe::LargeStreaming => {
+                    return std::task::Poll::Ready(Ok(ProbeOutcome::LargeStreaming));
+                }
+                FrameProbe::NeedMore(_) => {
+                    let mut tmp = [0u8; 8192];
+                    let mut read_buf = ReadBuf::new(&mut tmp);
+                    match std::pin::Pin::new(self.inner.get_mut().get_mut())
+                        .poll_read(cx, &mut read_buf)
+                    {
+                        std::task::Poll::Pending => {
+                            return std::task::Poll::Ready(Ok(ProbeOutcome::PartialWouldBlock));
+                        }
+                        std::task::Poll::Ready(Err(err)) => {
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                        std::task::Poll::Ready(Ok(())) => {
+                            let filled = read_buf.filled();
+                            if filled.is_empty() {
+                                return std::task::Poll::Ready(Ok(ProbeOutcome::Closed));
+                            }
+                            self.prefetch.extend_from_slice(filled);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for ServerStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if !self.prefetch.is_empty() {
+            let to_copy = self.prefetch.len().min(buf.remaining());
+            let chunk = self.prefetch.split_to(to_copy);
+            buf.put_slice(&chunk);
+            if self.prefetch.is_empty() && self.prefetch.capacity() > 64 * 1024 {
+                self.prefetch = BytesMut::new();
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ServerStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, io::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), io::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), io::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +577,34 @@ mod tests {
             }
             other => panic!("expected ConnectError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn inspect_buffered_frame_validates_fragmented_error_response_length_before_ready() {
+        // 1-byte fragmented ErrorResponse must wait for the 4-byte length header.
+        assert_eq!(
+            inspect_buffered_frame(b"E", 1024 * 1024),
+            FrameProbe::NeedMore(5)
+        );
+
+        // Oversized ErrorResponse length (> MAX_MESSAGE_SIZE) must fail closed immediately.
+        let mut oversized = vec![b'E'];
+        oversized.extend_from_slice(&(MAX_MESSAGE_SIZE + 1).to_be_bytes());
+        assert_eq!(
+            inspect_buffered_frame(&oversized, 1024 * 1024),
+            FrameProbe::InvalidLength(MAX_MESSAGE_SIZE + 1)
+        );
+
+        // Undersized ErrorResponse length (< 4) must fail closed immediately.
+        assert_eq!(
+            inspect_buffered_frame(&[b'E', 0, 0, 0, 3], 1024 * 1024),
+            FrameProbe::InvalidLength(3)
+        );
+
+        // Valid 5-byte header without body yet requests exact total frame size.
+        assert_eq!(
+            inspect_buffered_frame(&[b'E', 0, 0, 0, 12, b'S'], 1024 * 1024),
+            FrameProbe::NeedMore(13)
+        );
     }
 }

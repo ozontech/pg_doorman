@@ -246,11 +246,7 @@ enum MockCopyState {
     Extended,
 }
 
-async fn run_mock_pg_backend(
-    mut stream: TcpStream,
-    copy_sink: Arc<Mutex<Vec<Vec<u8>>>>,
-    pid: i32,
-) {
+async fn run_mock_pg_backend(mut stream: TcpStream, copy_sink: Arc<Mutex<Vec<Vec<u8>>>>, pid: i32) {
     // Handle StartupMessage (or SSLRequest followed by StartupMessage).
     loop {
         let Ok(len) = stream.read_i32().await else {
@@ -338,6 +334,9 @@ async fn run_mock_pg_backend(
                 b'f' => {
                     let mut off = 0;
                     let reason = read_cstr(&payload, &mut off);
+                    if reason == "delayed_backend_err" {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
                     let was_simple = copy_state == MockCopyState::Simple;
                     copy_state = MockCopyState::None;
                     copy_rows_this_cmd = 0;
@@ -437,6 +436,44 @@ async fn run_mock_pg_backend(
                         }
                         let _ = stream.flush().await;
                     }
+                } else if sql.trim() == "SELECT big_12k_then_err" {
+                    // Emit 70 DataRows (~9.1 KiB), flush strictly 8192 bytes mid-frame,
+                    // pause so recv_available() observes the partial frame and hits WouldBlock,
+                    // then flush the remainder of the partial frame + ErrorResponse WITHOUT
+                    // waiting for Sync (exact PostgreSQL elog.c:pq_flush() mid-scan error path).
+                    let row_val = "B".repeat(120);
+                    for _ in 0..70 {
+                        out_buf.put_slice(&be_data_row_one_val(&row_val));
+                    }
+                    let chunk = out_buf.split_to(8192);
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+
+                    out_buf.put_slice(&be_error("22012", "division by zero after 8 KiB flush"));
+                    ignore_till_sync = true;
+                    if stream.write_all(&out_buf).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    out_buf.clear();
+                } else if sql.trim() == "SELECT fragmented_huge_err" {
+                    // Hostile/malformed backend: flush 1-byte 'E' tag first so recv_available()
+                    // probes a 1-byte buffer, then send a declared length > MAX_MESSAGE_SIZE.
+                    out_buf.clear();
+                    if stream.write_all(b"E").await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let bad_len = (256_i32 * 1024 * 1024) + 1;
+                    let _ = stream.write_all(&bad_len.to_be_bytes()).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    return;
                 } else if let Some(val) = sql.trim().strip_prefix("SELECT ") {
                     if val == "aaaa" {
                         out_buf.put_slice(&be_error("42703", "column \"aaaa\" does not exist"));
@@ -569,6 +606,44 @@ async fn run_mock_pg_backend(
                         }
                         let _ = stream.flush().await;
                     }
+                } else if sql.trim() == "SELECT big_12k_then_err" {
+                    // Emit 70 DataRows (~9.1 KiB), flush strictly 8192 bytes mid-frame,
+                    // pause so recv_available() observes the partial frame and hits WouldBlock,
+                    // then flush the remainder of the partial frame + ErrorResponse WITHOUT
+                    // waiting for Sync (exact PostgreSQL elog.c:pq_flush() mid-scan error path).
+                    let row_val = "B".repeat(120);
+                    for _ in 0..70 {
+                        out_buf.put_slice(&be_data_row_one_val(&row_val));
+                    }
+                    let chunk = out_buf.split_to(8192);
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+
+                    out_buf.put_slice(&be_error("22012", "division by zero after 8 KiB flush"));
+                    ignore_till_sync = true;
+                    if stream.write_all(&out_buf).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    out_buf.clear();
+                } else if sql.trim() == "SELECT fragmented_huge_err" {
+                    // Hostile/malformed backend: flush 1-byte 'E' tag first so recv_available()
+                    // probes a 1-byte buffer, then send a declared length > MAX_MESSAGE_SIZE.
+                    out_buf.clear();
+                    if stream.write_all(b"E").await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let bad_len = (256_i32 * 1024 * 1024) + 1;
+                    let _ = stream.write_all(&bad_len.to_be_bytes()).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    return;
                 } else if let Some(val) = sql.trim().strip_prefix("SELECT ") {
                     out_buf.put_slice(&be_data_row_one_val(val.trim_end_matches(';')));
                     out_buf.put_slice(&be_command_complete("SELECT 1"));
@@ -747,7 +822,7 @@ async fn issue_285_288_pipelined_prepared_statements_reused_server() {
         c1.write_all(&batch).await.unwrap();
         c1.flush().await.unwrap();
 
-        let expected_codes = [b'1', b'2', b'T', b'D', b'C', b'Z'];
+        let expected_codes = *b"12TDCZ";
         for exp in expected_codes {
             let (code, body) = read_be_msg_timeout(&mut c1, Duration::from_secs(3)).await;
             assert_eq!(code as char, exp as char);
@@ -781,7 +856,7 @@ async fn issue_285_288_pipelined_prepared_statements_reused_server() {
 
     // Must arrive in EXACT protocol order: ParseComplete for SELECT 1 MUST appear
     // right before the second BindComplete, NOT before SELECT 2's ParseComplete!
-    let expected = [b'1', b'2', b'T', b'D', b'C', b'1', b'2', b'T', b'D', b'C'];
+    let expected = *b"12TDC12TDC";
     let mut rows = Vec::new();
     let mut actual_codes = Vec::new();
     for _ in 0..expected.len() {
@@ -792,7 +867,10 @@ async fn issue_285_288_pipelined_prepared_statements_reused_server() {
         }
     }
     let expected_chars: Vec<char> = expected.iter().map(|&c| c as char).collect();
-    assert_eq!(actual_codes, expected_chars, "pipeline response order broken");
+    assert_eq!(
+        actual_codes, expected_chars,
+        "pipeline response order broken"
+    );
     assert_eq!(rows, vec!["2".to_string(), "1".to_string()]);
 
     // Close pipeline with Sync -> ReadyForQuery('I')
@@ -1247,7 +1325,10 @@ async fn second_pipelined_query_flushes_early_after_valid_first_query() {
             break;
         }
     }
-    assert!(got_error, "expected early ErrorResponse for second pipelined query");
+    assert!(
+        got_error,
+        "expected early ErrorResponse for second pipelined query"
+    );
 
     // Finish pipeline with Sync -> ReadyForQuery('I')
     client.write_all(&fe_sync()).await.unwrap();
@@ -1322,4 +1403,175 @@ async fn bind_missing_on_server_during_in_flight_pipeline_preserves_q1_results()
     }
     assert_eq!(got_codes, expected);
     assert_eq!(got_rows, vec!["11".to_string(), "77".to_string()]);
+}
+
+#[tokio::test]
+async fn pg_8kib_mid_frame_flush_then_delayed_error_surfaces_without_sync() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start().await;
+
+    let mut client = harness.connect_client().await;
+
+    // Unsynchronized query emits 8192 bytes ending mid-DataRow, pauses 40 ms, and then
+    // emits the remainder + ErrorResponse("22012") without waiting for client Sync.
+    let mut req = Vec::new();
+    req.extend_from_slice(&fe_parse("", "SELECT big_12k_then_err"));
+    req.extend_from_slice(&fe_bind("", ""));
+    req.extend_from_slice(&fe_describe_portal(""));
+    req.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&req).await.unwrap();
+    client.flush().await.unwrap();
+
+    // Client waits for early ErrorResponse BEFORE sending Sync — must NOT deadlock!
+    assert_eq!(
+        read_be_msg_timeout(&mut client, Duration::from_secs(2))
+            .await
+            .0 as char,
+        '1'
+    );
+    assert_eq!(
+        read_be_msg_timeout(&mut client, Duration::from_secs(2))
+            .await
+            .0 as char,
+        '2'
+    );
+    assert_eq!(
+        read_be_msg_timeout(&mut client, Duration::from_secs(2))
+            .await
+            .0 as char,
+        'T'
+    );
+
+    let mut rows = 0usize;
+    loop {
+        let (code, body) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        match code as char {
+            'D' => {
+                assert_eq!(parse_data_row_single(&body).len(), 120);
+                rows += 1;
+            }
+            'E' => {
+                assert_eq!(parse_error_sqlstate(&body), "22012");
+                break;
+            }
+            other => panic!("unexpected frame '{other}' waiting for post-8KiB ErrorResponse"),
+        }
+    }
+    assert_eq!(rows, 70);
+
+    // Send Sync to exit aborted pipeline and verify subsequent query succeeds.
+    client.write_all(&fe_sync()).await.unwrap();
+    client.flush().await.unwrap();
+    let (c, b) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+    assert_eq!(c as char, 'Z');
+    assert_eq!(b, vec![b'I']);
+
+    client.write_all(&fe_query("SELECT 42")).await.unwrap();
+    client.flush().await.unwrap();
+    for exp in ['T', 'D', 'C', 'Z'] {
+        let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(c as char, exp);
+    }
+}
+
+#[tokio::test]
+async fn extended_copy_fail_waits_for_error_before_sync_past_100ms_threshold() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start().await;
+
+    let mut client = harness.connect_client().await;
+
+    // Round 1: immediate backend ErrorResponse, client waits >150 ms before reading/sending Sync.
+    for reason in ["immediate_abort", "delayed_backend_err"] {
+        let mut req = Vec::new();
+        req.extend_from_slice(&fe_parse("", "COPY t(i) FROM STDIN"));
+        req.extend_from_slice(&fe_bind("", ""));
+        req.extend_from_slice(&fe_describe_portal(""));
+        req.extend_from_slice(&fe_execute("", 0));
+        req.extend_from_slice(&fe_sync());
+        client.write_all(&req).await.unwrap();
+        client.flush().await.unwrap();
+
+        for exp in ['1', '2', 'n', 'G'] {
+            let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+            assert_eq!(c as char, exp);
+        }
+
+        // Send CopyData + CopyFail WITHOUT Sync!
+        let mut abort_only = Vec::new();
+        abort_only.extend_from_slice(&fe_copy_data(b"bad\n"));
+        abort_only.extend_from_slice(&fe_copy_fail(reason));
+        client.write_all(&abort_only).await.unwrap();
+        client.flush().await.unwrap();
+
+        if reason == "immediate_abort" {
+            // Sleep >100 ms before reading so wait_for_next_message crosses the 100 ms mark.
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        }
+
+        // Must receive the real 57014 ErrorResponse, NOT a synthetic 08006 disconnect!
+        let (c1, b1) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(c1 as char, 'E');
+        assert_eq!(parse_error_sqlstate(&b1), "57014", "reason={reason}");
+
+        // Now send Sync to drain ReadyForQuery('I')
+        client.write_all(&fe_sync()).await.unwrap();
+        client.flush().await.unwrap();
+        let (c2, b2) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(c2 as char, 'Z');
+        assert_eq!(b2, vec![b'I']);
+    }
+
+    // Follow-up query must succeed cleanly.
+    client.write_all(&fe_query("SELECT 42")).await.unwrap();
+    client.flush().await.unwrap();
+    for exp in ['T', 'D', 'C', 'Z'] {
+        let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(c as char, exp);
+    }
+}
+
+#[tokio::test]
+async fn fragmented_oversized_error_response_rejected_without_oom() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start().await;
+
+    let mut client = harness.connect_client().await;
+
+    let mut req = Vec::new();
+    req.extend_from_slice(&fe_parse("", "SELECT fragmented_huge_err"));
+    req.extend_from_slice(&fe_bind("", ""));
+    req.extend_from_slice(&fe_describe_portal(""));
+    req.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&req).await.unwrap();
+    client.flush().await.unwrap();
+
+    // Proxy must reject the oversized fragmented ErrorResponse with terminal ErrorResponse or EOF
+    // within 2 seconds without attempting a 256 MiB+ allocation.
+    let mut saw_disconnect_or_err = false;
+    for _ in 0..8 {
+        let mut hdr = [0u8; 5];
+        match timeout(Duration::from_secs(2), client.read_exact(&mut hdr)).await {
+            Ok(Err(_)) => {
+                saw_disconnect_or_err = true;
+                break;
+            }
+            Ok(Ok(_)) => {
+                let code = hdr[0];
+                let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                assert!(
+                    (4..=65536).contains(&len),
+                    "proxy forwarded unvalidated length {len}"
+                );
+                let mut body = vec![0u8; (len - 4) as usize];
+                client.read_exact(&mut body).await.unwrap();
+                if code == b'E' {
+                    saw_disconnect_or_err = true;
+                    break;
+                }
+            }
+            Err(_) => panic!("timed out waiting for proxy rejection of oversized ErrorResponse"),
+        }
+    }
+    assert!(saw_disconnect_or_err);
 }

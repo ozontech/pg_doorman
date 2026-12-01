@@ -8,13 +8,11 @@
 
 use std::future::poll_fn;
 use std::mem;
-use std::pin::Pin;
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use bytes::{Buf, BufMut, BytesMut};
 use log::{error, info, warn};
-use tokio::io::AsyncBufRead;
 
 /// Replace newlines and carriage returns to keep log lines single-line.
 fn sanitize_for_log(s: &str) -> String {
@@ -38,6 +36,7 @@ use crate::messages::{
 
 use super::parameters::ServerParameters;
 use super::server_backend::{CopyMode, Server};
+use super::stream::ProbeOutcome;
 
 /// Outcome of a non-blocking drain of currently available backend messages.
 pub(crate) enum ServerAvailable {
@@ -369,7 +368,7 @@ fn handle_ready_for_query(server: &mut Server, message: &mut BytesMut) -> Result
     server.data_available = false;
     server.ignore_till_sync = false;
     server.has_in_flight_extended = false;
-    server.has_partial_buffered_frame = false;
+    server.has_deferred_large_frame = false;
     server.pending_extended_copy_sync = false;
     Ok(())
 }
@@ -436,7 +435,7 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
 
     // Handle async/pipeline mode errors: PostgreSQL sets `ignore_till_sync = true`
     // (postgres.c:4578) and discards all subsequent extended messages until Sync.
-    if server.is_async() || server.has_in_flight_extended {
+    if server.is_async() || server.has_in_flight_extended || server.pending_extended_copy_sync {
         server.ignore_till_sync = true;
         server.data_available = false;
         server.cleanup_state.needs_cleanup();
@@ -924,85 +923,45 @@ fn take_server_buffer(server: &mut Server) -> BytesMut {
     bytes
 }
 
-/// Inspect a non-blocking slice from `BufStream::poll_fill_buf()` to determine
-/// whether a complete PG wire frame can be consumed without blocking.
-///
-/// PostgreSQL's `internal_putbytes()` (`pqcomm.c:1285-1315`) flushes its 8 KiB
-/// `PqSendBuffer` without aligning to protocol message boundaries. Attempting
-/// `read_message_body_reuse().await` on a mid-frame flush would block forever
-/// until the client sends `Flush`/`Sync`. We therefore require all `1 + len`
-/// bytes to be buffered already, EXCEPT for `ErrorResponse` ('E'), which
-/// PostgreSQL always flushes in full via `elog.c:pq_flush()`, and never start
-/// `pending_large_message` streaming inside `recv_available()`.
-enum FrameProbe {
-    /// Complete frame is already buffered in `BufStream` (or full `ErrorResponse`).
-    Ready,
-    /// Only a partial frame (or a large streaming frame) is buffered; leave untouched
-    /// in `BufStream` so `recv()` drains it once `Flush`/`Sync` arrives.
-    IncompleteOrLarge,
-    /// Malformed frame length (< 4 or > MAX_MESSAGE_SIZE).
-    InvalidLength(i32),
-}
-
-fn inspect_buffered_frame(buf: &[u8], max_message_size: i32) -> FrameProbe {
-    if buf.is_empty() {
-        return FrameProbe::IncompleteOrLarge;
-    }
-    // PostgreSQL always flushes ErrorResponse ('E') in full via `elog.c:pq_flush()`.
-    if buf[0] == b'E' {
-        if buf.len() >= 5 {
-            let msg_len = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
-            if !(4..=MAX_MESSAGE_SIZE).contains(&msg_len) {
-                return FrameProbe::InvalidLength(msg_len);
-            }
-        }
-        return FrameProbe::Ready;
-    }
-    if buf.len() < 5 {
-        return FrameProbe::IncompleteOrLarge;
-    }
-    let code = buf[0] as char;
-    let msg_len = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
-    if !(4..=MAX_MESSAGE_SIZE).contains(&msg_len) {
-        return FrameProbe::InvalidLength(msg_len);
-    }
-    if max_message_size > 0 && msg_len > max_message_size && matches!(code, 'D' | 'd' | 'V') {
-        return FrameProbe::IncompleteOrLarge;
-    }
-    let frame_len = 1 + (msg_len as usize);
-    if buf.len() >= frame_len {
-        FrameProbe::Ready
+#[inline]
+fn pipeline_prefetch_cap(max_message_size: i32) -> usize {
+    if max_message_size <= 0 {
+        MAX_MESSAGE_SIZE as usize
     } else {
-        FrameProbe::IncompleteOrLarge
+        (max_message_size as usize).max(64 * 1024)
     }
 }
 
 /// Non-blockingly check whether `server.stream` already holds at least one
-/// complete backend frame (or a flushed `ErrorResponse`) in `BufStream`/socket.
+/// complete backend frame (or a terminal protocol error / EOF).
+///
+/// If a partial frame (`< 1 + len`) is buffered (for example after PostgreSQL's
+/// 8 KiB `PqSendBuffer` mid-frame flush), `poll_probe_frame` drains `BufStream`
+/// into `ServerStream::prefetch` and polls `StreamInner` until `Poll::Pending`,
+/// clearing socket readiness without disabling future `server_readable()` wakeups.
 pub(crate) async fn has_complete_buffered_frame(server: &mut Server) -> bool {
-    let probe = poll_fn(|cx| match Pin::new(&mut server.stream).poll_fill_buf(cx) {
-        Poll::Pending => Poll::Ready(false),
-        Poll::Ready(Ok(&[])) => Poll::Ready(true), // EOF must be observed by recv_available
-        Poll::Ready(Ok(buf)) => {
-            let ready = !matches!(
-                inspect_buffered_frame(buf, server.max_message_size),
-                FrameProbe::IncompleteOrLarge
-            );
-            Poll::Ready(ready)
+    if server.pending_large_message.is_some() {
+        return false;
+    }
+    let cap = pipeline_prefetch_cap(server.max_message_size);
+    poll_fn(|cx| match server.stream.poll_probe_frame(cx, cap) {
+        Poll::Pending | Poll::Ready(Ok(ProbeOutcome::PartialWouldBlock)) => Poll::Ready(false),
+        Poll::Ready(Ok(ProbeOutcome::LargeStreaming)) => {
+            server.has_deferred_large_frame = true;
+            Poll::Ready(false)
         }
-        Poll::Ready(Err(_)) => Poll::Ready(true), // I/O error must be observed by recv_available
+        Poll::Ready(Ok(
+            ProbeOutcome::Ready | ProbeOutcome::InvalidLength(_) | ProbeOutcome::Closed,
+        )) => Poll::Ready(true),
+        Poll::Ready(Err(_)) => Poll::Ready(true),
     })
-    .await;
-    probe
+    .await
 }
 
 /// Non-blockingly check whether the backend has sent complete messages (for example
 /// an early `ErrorResponse` flushed via `elog.c:pq_flush()` during pipelining) and
-/// drain all complete frames currently buffered without ever blocking on a mid-frame
+/// drain all complete frames currently buffered without blocking on a mid-frame
 /// 8 KiB `PqSendBuffer` flush (`pqcomm.c:1285-1315`).
-///
-/// Uses `AsyncBufRead::poll_fill_buf` so spurious readiness notifications and partial
-/// frames consume zero bytes and TLS streams are never corrupted.
 pub(crate) async fn recv_available<C>(
     server: &mut Server,
     _client_stream: C,
@@ -1017,36 +976,30 @@ where
         return Ok(ServerAvailable::WouldBlock);
     }
 
+    let cap = pipeline_prefetch_cap(server.max_message_size);
     let mut drained_any = false;
 
     loop {
-        let probe = poll_fn(|cx| match Pin::new(&mut server.stream).poll_fill_buf(cx) {
+        let probe = poll_fn(|cx| match server.stream.poll_probe_frame(cx, cap) {
             Poll::Pending => Poll::Ready(Ok(None)),
-            Poll::Ready(Ok(&[])) => Poll::Ready(Ok(Some(Err(0_i32)))), // EOF marker
-            Poll::Ready(Ok(buf)) => {
-                let fp = inspect_buffered_frame(buf, server.max_message_size);
-                Poll::Ready(Ok(Some(Ok(fp))))
-            }
+            Poll::Ready(Ok(outcome)) => Poll::Ready(Ok(Some(outcome))),
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
         })
         .await;
 
         match probe {
-            Ok(None) => break,
-            Ok(Some(Err(_eof))) => {
+            Ok(None) | Ok(Some(ProbeOutcome::PartialWouldBlock)) => break,
+            Ok(Some(ProbeOutcome::LargeStreaming)) => {
+                server.has_deferred_large_frame = true;
+                break;
+            }
+            Ok(Some(ProbeOutcome::Closed)) => {
                 if drained_any {
                     break;
                 }
                 return Ok(ServerAvailable::Closed);
             }
-            Ok(Some(Ok(FrameProbe::IncompleteOrLarge))) => {
-                // Mid-frame 8 KiB flush or large streaming frame: leave bytes untouched
-                // in BufStream until Flush/Sync invokes recv(). Mark partial so the wait
-                // loop does not spin on Tokio's cached socket readiness flag.
-                server.has_partial_buffered_frame = true;
-                break;
-            }
-            Ok(Some(Ok(FrameProbe::InvalidLength(bad_len)))) => {
+            Ok(Some(ProbeOutcome::InvalidLength(bad_len))) => {
                 if bad_len > MAX_MESSAGE_SIZE {
                     server.mark_bad(
                         format!(
@@ -1061,7 +1014,7 @@ where
                     "Message length is too small: {bad_len}"
                 )));
             }
-            Ok(Some(Ok(FrameProbe::Ready))) => {}
+            Ok(Some(ProbeOutcome::Ready)) => {}
             Err(err) => {
                 server.mark_bad(&format!("server read error while pipelining: {err}"));
                 return Err(Error::SocketError(format!(

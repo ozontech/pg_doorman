@@ -24,10 +24,10 @@ use crate::messages::{
 use crate::pool::CANCELED_PIDS;
 use crate::server::protocol_io::ServerAvailable;
 use crate::server::Server;
-use tokio::io::AsyncBufReadExt;
 use crate::utils::buffering_writer::BufferingWriter;
 use crate::utils::debug_messages::{log_client_to_server, log_server_to_client};
 use crate::web::metrics::{POOLER_CHECK_QUERY_BACKEND_TOTAL, POOLER_CHECK_QUERY_CACHE_TOTAL};
+use tokio::io::AsyncBufReadExt;
 
 // =============================================================================
 // PostgreSQL Extended Query Protocol - Documentation
@@ -250,10 +250,11 @@ where
     ) -> Result<NextClientMessage, Error> {
         let has_buffered_extended =
             !self.buffer.is_empty() && !server.in_copy_mode() && !server.ignore_till_sync();
+        let has_in_flight = server.has_in_flight_extended || server.pending_extended_copy_sync;
 
         // Fast hot path: no in-flight or buffered extended messages -> original
         // 3-level strategy with zero extra syscalls.
-        if !server.has_in_flight_extended && !has_buffered_extended {
+        if !has_in_flight && !has_buffered_extended {
             let mut read_fut = std::pin::pin!(read_message_reuse(
                 &mut self.read,
                 &mut self.read_buf,
@@ -299,9 +300,10 @@ where
                 .map(NextClientMessage::Message);
         }
 
-        let watch_server = server.has_in_flight_extended && !server.has_partial_buffered_frame;
+        let watch_server = (server.has_in_flight_extended || server.pending_extended_copy_sync)
+            && !server.has_deferred_large_frame;
 
-        // If the backend already has a complete framed message sitting inside `BufStream`
+        // If the backend already has a complete framed message sitting inside `ServerStream`
         // (or decrypted inside `TlsStream`), drain it immediately instead of awaiting raw
         // socket readiness (which would miss already-buffered userspace bytes).
         if watch_server && server.has_complete_buffered_frame().await {
@@ -348,16 +350,16 @@ where
             }
         }
 
-        let watch_server = server.has_in_flight_extended && !server.has_partial_buffered_frame;
+        let watch_server = (server.has_in_flight_extended || server.pending_extended_copy_sync)
+            && !server.has_deferred_large_frame;
 
-        // Re-check BufStream after potential flush before parking in select!.
+        // Re-check `ServerStream` after potential flush before parking in select!.
         if watch_server && server.has_complete_buffered_frame().await {
             return Ok(NextClientMessage::ServerReadable);
         }
 
-        // If `recv_available()` left a partial frame in `BufStream` (PG 8 KiB mid-frame
-        // flush), do not race `server_readable()` — wait directly for the client's next
-        // message (`Flush`/`Sync` will invoke `server.recv()` to drain the partial frame).
+        // Only if a huge streaming message (`> max_message_size`) was deferred to `recv()`,
+        // wait directly for the client's next message (`Flush`/`Sync`).
         if !watch_server {
             return read_message_reuse(&mut self.read, &mut self.read_buf, self.max_memory_usage)
                 .await
@@ -755,7 +757,7 @@ where
 
         // All responses up to this Sync/Flush have been drained from the backend.
         server.has_in_flight_extended = false;
-        server.has_partial_buffered_frame = false;
+        server.has_deferred_large_frame = false;
 
         // Only Sync ('S') closes the implicit pipeline transaction and emits ReadyForQuery
         // (postgres.c:5048-5066). On Flush ('H'), keep `pending_extended_copy_sync` and
@@ -835,12 +837,14 @@ where
 
         if is_extended_copy {
             // Extended query COPY FROM STDIN (postgres.c / libpq fe-exec.c:2801):
-            // PostgreSQL buffers CommandComplete (or ErrorResponse on CopyFail)
-            // and waits for the client's Sync ('S') or Flush ('H') before emitting
-            // ReadyForQuery and flushing its output buffer. Return to the transaction
-            // loop so the client's Sync/Flush is read and forwarded next.
+            // PostgreSQL buffers CommandComplete on CopyDone, or immediately flushes
+            // ErrorResponse on CopyFail (elog.c:pq_flush()) while waiting for Sync ('S')
+            // to emit ReadyForQuery. Keep backend monitoring active (`has_in_flight_extended`
+            // / `pending_extended_copy_sync`) so an early ErrorResponse before Sync is
+            // forwarded rather than misclassified as a dead backend after 100 ms.
             server.exit_copy_mode();
             server.pending_extended_copy_sync = true;
+            server.has_in_flight_extended = true;
             self.prepared.batch_operations.push(BatchOperation::Execute);
             return Ok(TransactionAction::Continue);
         }

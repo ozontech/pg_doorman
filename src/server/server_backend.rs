@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use bytes::{Buf, BufMut, BytesMut};
 use log::{error, info, warn};
 use lru::LruCache;
-use tokio::io::{AsyncReadExt, BufStream};
+use tokio::io::AsyncReadExt;
 
 use crate::auth::scram_client::ScramSha256;
 use crate::config::{get_config, tls, Address, BackendAuthMethod, User};
@@ -24,7 +24,7 @@ use crate::stats::ServerStats;
 use super::authentication::handle_authentication;
 use super::cleanup::CleanupState;
 use super::parameters::ServerParameters;
-use super::stream::{create_tcp_stream_inner, create_unix_stream_inner, StreamInner};
+use super::stream::{create_tcp_stream_inner, create_unix_stream_inner, ServerStream, StreamInner};
 use super::{prepared_statements, protocol_io, startup_cancel};
 
 /// Buffer flush threshold in bytes (8 KiB).
@@ -57,7 +57,7 @@ pub struct Server {
     pub(crate) address: Address,
 
     /// Buffered TCP or Unix socket stream for communication with the PostgreSQL server.
-    pub(crate) stream: BufStream<StreamInner>,
+    pub(crate) stream: ServerStream,
 
     /// Response buffer for accumulating server messages before forwarding them to the client.
     pub(crate) buffer: BytesMut,
@@ -100,11 +100,10 @@ pub struct Server {
     /// early ErrorResponse or streamed rows while we await the next client message.
     pub(crate) has_in_flight_extended: bool,
 
-    /// True when `recv_available()` left a partial frame (e.g. PostgreSQL 8 KiB
-    /// `PqSendBuffer` mid-frame flush) untouched inside `BufStream`. Prevents
-    /// re-polling `server_readable()` (which would spin on cached readiness) until
-    /// `recv()` consumes the rest of the frame on `Flush`/`Sync`.
-    pub(crate) has_partial_buffered_frame: bool,
+    /// True when `recv_available()` encountered a valid streaming message header
+    /// (`'D'`/`'d'`/`'V'`) exceeding the streaming threshold (`max_message_size`) and
+    /// deferred draining until `Flush`/`Sync` invokes `recv()`.
+    pub(crate) has_deferred_large_frame: bool,
 
     /// Async mode state: true when using Flush messages instead of Sync.
     /// In async mode, the server doesn't wait for ReadyForQuery after each command.
@@ -527,7 +526,7 @@ impl Server {
                 self.address.host, self.address.database, self.address.username
             )));
         }
-        if !self.buffer.is_empty() {
+        if !self.buffer.is_empty() || self.stream.has_buffered_read_data() {
             warn!(
                 "[{}@{}] server returned with non-empty buffer pid={}",
                 self.address.username, self.address.pool_name, self.process_id
@@ -610,7 +609,7 @@ impl Server {
         self.pending_extended_copy_sync = false;
         self.ignore_till_sync = false;
         self.has_in_flight_extended = false;
-        self.has_partial_buffered_frame = false;
+        self.has_deferred_large_frame = false;
         Ok(())
     }
 
@@ -1200,7 +1199,7 @@ impl Server {
 
                     let server = Server {
                         address: address.to_owned(),
-                        stream: BufStream::new(stream),
+                        stream: ServerStream::new(stream),
                         buffer: BytesMut::with_capacity(BUFFER_FLUSH_THRESHOLD),
                         read_buf: BytesMut::with_capacity(BUFFER_FLUSH_THRESHOLD),
                         server_parameters,
@@ -1211,7 +1210,7 @@ impl Server {
                         pending_extended_copy_sync: false,
                         ignore_till_sync: false,
                         has_in_flight_extended: false,
-                        has_partial_buffered_frame: false,
+                        has_deferred_large_frame: false,
                         data_available: false,
                         bad: false,
                         async_mode: false,
