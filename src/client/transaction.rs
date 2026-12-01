@@ -240,7 +240,10 @@ where
     ///    against `server_readable()`.  Detects dead servers (e.g.
     ///    `pg_terminate_backend`, `idle_in_transaction_session_timeout`) and
     ///    releases the pool slot early instead of holding it indefinitely.
-    async fn wait_for_next_message(&mut self, server: &Server) -> Result<NextClientMessage, Error> {
+    async fn wait_for_next_message(
+        &mut self,
+        server: &mut Server,
+    ) -> Result<NextClientMessage, Error> {
         let mut read_fut = std::pin::pin!(read_message_reuse(
             &mut self.read,
             &mut self.read_buf,
@@ -1127,7 +1130,7 @@ where
                                     );
                                     server
                                         .mark_bad("server closed while client idle in transaction");
-                                    let _ = error_response(
+                                    let _ = error_response_terminal(
                                         &mut self.write,
                                         "server closed the connection unexpectedly while client was idle in transaction",
                                         "08006",

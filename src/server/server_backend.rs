@@ -293,25 +293,23 @@ impl Server {
         let _ = self.stream.get_ref().readable().await;
     }
 
-    /// Verify that server_readable() readiness is genuine, not spurious.
-    /// Returns true if the connection is alive (WouldBlock = no real data).
-    /// Returns false if the server sent data or closed the connection (dead).
-    pub fn check_server_alive(&self) -> bool {
-        if self.stream.get_ref().is_tls() {
-            // For TLS connections, readable() fires on raw TCP socket readiness.
-            // Calling try_read() on the raw socket would consume bytes that the
-            // TLS layer hasn't processed, corrupting the session.
-            //
-            // On an idle PostgreSQL connection, the raw socket should never become
-            // readable (PostgreSQL does not send unsolicited data, and TLS
-            // renegotiation is disabled since PG14). If readable() fired, the
-            // server disconnected or sent an error — treat as dead.
-            return false;
-        }
-        let mut buf = [0u8; 1];
+    /// Verify that `server_readable()` readiness is genuine, not spurious.
+    ///
+    /// Polls `AsyncBufRead::poll_fill_buf` through the buffered stream (including
+    /// `TlsStream` when TLS is active) with a no-op waker:
+    /// - `Poll::Pending`: no application data arrived; OpenSSL absorbed any
+    ///   RFC 8446 §4.6.1 TLS 1.3 `NewSessionTicket` post-handshake record and
+    ///   Tokio cleared any stale cached `READABLE` readiness bit on `WouldBlock`,
+    ///   so the backend is alive (`true`) and `self.stream.buffer()` remains empty.
+    /// - `Poll::Ready(Ok(&[]) | Ok(_) | Err(_))`: backend closed (`EOF`), sent an
+    ///   unsolicited error (`FATAL` `25P03` / `57P01`), or hit a socket error (`false`).
+    pub fn check_server_alive(&mut self) -> bool {
+        use tokio::io::AsyncBufRead;
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
         matches!(
-            self.stream.get_ref().try_read(&mut buf),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            std::pin::Pin::new(&mut self.stream).poll_fill_buf(&mut cx),
+            std::task::Poll::Pending
         )
     }
 
