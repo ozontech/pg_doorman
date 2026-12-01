@@ -307,6 +307,30 @@ async fn run_mock_pg_backend(mut stream: TcpStream, copy_sink: Arc<Mutex<Vec<Vec
         if copy_state != MockCopyState::None {
             match code {
                 b'd' => {
+                    let delayed = payload.windows(16).any(|w| w == b"DELAYED_BAD_ROW\n");
+                    if delayed || payload.windows(8).any(|w| w == b"BAD_ROW\n") {
+                        if delayed {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        let was_simple = copy_state == MockCopyState::Simple;
+                        copy_state = MockCopyState::None;
+                        copy_rows_this_cmd = 0;
+                        out_buf.put_slice(&be_error(
+                            "22P02",
+                            "invalid input syntax for type integer: \"BAD_ROW\"",
+                        ));
+                        if was_simple {
+                            out_buf.put_slice(&be_ready_for_query(b'I'));
+                        } else {
+                            ignore_till_sync = true;
+                        }
+                        if stream.write_all(&out_buf).await.is_err() {
+                            return;
+                        }
+                        let _ = stream.flush().await;
+                        out_buf.clear();
+                        continue;
+                    }
                     copy_sink.lock().await.push(payload);
                     copy_rows_this_cmd += 1;
                     continue;
@@ -504,6 +528,19 @@ async fn run_mock_pg_backend(mut stream: TcpStream, copy_sink: Arc<Mutex<Vec<Vec
                         return;
                     }
                     let _ = stream.flush().await;
+                } else if sql.trim() == "SELECT large_row_then_eof" {
+                    // Single 10 KiB DataRow exceeding `message_size_to_be_stream = 4KB`:
+                    // flush 8192 bytes mid-frame so `recv_available()` forwards the header +
+                    // partial payload to the client, pause 40 ms, then drop the TCP socket (EOF).
+                    let big_val = "L".repeat(10_240);
+                    out_buf.put_slice(&be_data_row_one_val(&big_val));
+                    let chunk = out_buf.split_to(8192);
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    return;
                 } else if let Some(val) = sql.trim().strip_prefix("SELECT ") {
                     if val == "aaaa" {
                         out_buf.put_slice(&be_error("42703", "column \"aaaa\" does not exist"));
@@ -704,6 +741,19 @@ async fn run_mock_pg_backend(mut stream: TcpStream, copy_sink: Arc<Mutex<Vec<Vec
                         return;
                     }
                     let _ = stream.flush().await;
+                } else if sql.trim() == "SELECT large_row_then_eof" {
+                    // Single 10 KiB DataRow exceeding `message_size_to_be_stream = 4KB`:
+                    // flush 8192 bytes mid-frame so `recv_available()` forwards the header +
+                    // partial payload to the client, pause 40 ms, then drop the TCP socket (EOF).
+                    let big_val = "L".repeat(10_240);
+                    out_buf.put_slice(&be_data_row_one_val(&big_val));
+                    let chunk = out_buf.split_to(8192);
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    return;
                 } else if let Some(val) = sql.trim().strip_prefix("SELECT ") {
                     out_buf.put_slice(&be_data_row_one_val(val.trim_end_matches(';')));
                     out_buf.put_slice(&be_command_complete("SELECT 1"));
@@ -1707,4 +1757,133 @@ async fn large_streaming_row_mid_frame_then_error_and_sync_resume() {
     let (cz2, bz2) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
     assert_eq!(cz2 as char, 'Z');
     assert_eq!(bz2, vec![b'I']);
+}
+
+#[tokio::test]
+async fn large_streaming_row_backend_eof_closes_client_without_corrupting_payload() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start_with_stream_threshold(Some("4KB")).await;
+
+    let mut client = harness.connect_client().await;
+
+    let mut req = Vec::new();
+    req.extend_from_slice(&fe_parse("", "SELECT large_row_then_eof"));
+    req.extend_from_slice(&fe_bind("", ""));
+    req.extend_from_slice(&fe_describe_portal(""));
+    req.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&req).await.unwrap();
+    client.flush().await.unwrap();
+
+    for exp in ['1', '2', 'T'] {
+        let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(c as char, exp);
+    }
+
+    // Read the 5-byte DataRow header (`D` + declared length) followed by all bytes until EOF.
+    let mut hdr = [0u8; 5];
+    timeout(Duration::from_secs(2), client.read_exact(&mut hdr))
+        .await
+        .expect("timed out reading DataRow header")
+        .expect("read DataRow header");
+    assert_eq!(hdr[0], b'D');
+    let declared_len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    assert!(declared_len > 10_240);
+
+    let mut remaining = Vec::new();
+    timeout(Duration::from_secs(2), client.read_to_end(&mut remaining))
+        .await
+        .expect("timed out waiting for client EOF after mid-frame backend EOF")
+        .expect("read_to_end after mid-frame backend EOF");
+
+    // Must be cleanly truncated (< declared_len - 4) with ZERO synthetic ErrorResponse
+    // ('E' / "08006") bytes spliced inside the DataRow payload!
+    assert!(
+        remaining.len() < declared_len - 4,
+        "expected truncated DataRow on backend EOF, got {} of {} bytes",
+        remaining.len(),
+        declared_len - 4
+    );
+    assert!(remaining.len() > 6, "expected partial DataRow payload");
+    assert_eq!(&remaining[0..2], &[0, 1], "1 column expected");
+    assert!(
+        remaining[6..].iter().all(|&b| b == b'L'),
+        "synthetic ErrorResponse or non-payload bytes were injected into truncated DataRow!"
+    );
+
+    // Dead backend must have been evicted; a fresh client connection succeeds cleanly.
+    let mut client2 = harness.connect_client().await;
+    client2.write_all(&fe_query("SELECT 42")).await.unwrap();
+    client2.flush().await.unwrap();
+    for exp in ['T', 'D', 'C', 'Z'] {
+        let (c, _) = read_be_msg_timeout(&mut client2, Duration::from_secs(2)).await;
+        assert_eq!(c as char, exp);
+    }
+}
+
+#[tokio::test]
+async fn extended_copy_in_mid_stream_backend_error_before_copy_done_past_100ms() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start().await;
+
+    let mut client = harness.connect_client().await;
+
+    for bad_marker in [&b"BAD_ROW\n"[..], &b"DELAYED_BAD_ROW\n"[..]] {
+        let mut req = Vec::new();
+        req.extend_from_slice(&fe_parse("", "COPY t(i) FROM STDIN"));
+        req.extend_from_slice(&fe_bind("", ""));
+        req.extend_from_slice(&fe_describe_portal(""));
+        req.extend_from_slice(&fe_execute("", 0));
+        req.extend_from_slice(&fe_sync());
+        client.write_all(&req).await.unwrap();
+        client.flush().await.unwrap();
+
+        for exp in ['1', '2', 'n', 'G'] {
+            let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+            assert_eq!(c as char, exp);
+        }
+
+        // Send > 8 KiB of CopyData plus a malformed row WITHOUT CopyDone/Sync:
+        // Round 1 (`BAD_ROW\n`): backend errors immediately, client sleeps 160 ms before reading.
+        // Round 2 (`DELAYED_BAD_ROW\n`): backend sleeps 150 ms while `CopyMode::Extended` is active.
+        let mut stream_data = Vec::new();
+        for _ in 0..90 {
+            stream_data.extend_from_slice(&fe_copy_data(&[b'1'; 100]));
+        }
+        stream_data.extend_from_slice(&fe_copy_data(bad_marker));
+        client.write_all(&stream_data).await.unwrap();
+        client.flush().await.unwrap();
+
+        if bad_marker == b"BAD_ROW\n" {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        }
+
+        // Must receive PostgreSQL's real 22P02 ErrorResponse, NOT a synthetic 08006 disconnect!
+        let (ce, be) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(ce as char, 'E');
+        assert_eq!(parse_error_sqlstate(&be), "22P02");
+
+        // Trailing CopyData + CopyDone + Sync sent while PG is in `ignore_till_sync` must be
+        // absorbed cleanly and yield ReadyForQuery('I') without disconnecting the client.
+        let mut finish = Vec::new();
+        finish.extend_from_slice(&fe_copy_data(b"999\n"));
+        finish.extend_from_slice(&fe_copy_done());
+        finish.extend_from_slice(&fe_sync());
+        client.write_all(&finish).await.unwrap();
+        client.flush().await.unwrap();
+
+        let (cz, bz) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(cz as char, 'Z');
+        assert_eq!(bz, vec![b'I']);
+    }
+
+    // Follow-up query on the same client session succeeds cleanly.
+    client.write_all(&fe_query("SELECT 42")).await.unwrap();
+    client.flush().await.unwrap();
+    for exp in ['T', 'D', 'C', 'Z'] {
+        let (c, b) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(c as char, exp);
+        if c == b'D' {
+            assert_eq!(parse_data_row_single(&b), "42");
+        }
+    }
 }

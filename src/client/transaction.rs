@@ -248,9 +248,12 @@ where
         &mut self,
         server: &mut Server,
     ) -> Result<NextClientMessage, Error> {
-        let has_buffered_extended =
-            !self.buffer.is_empty() && !server.in_copy_mode() && !server.ignore_till_sync();
-        let has_in_flight = server.has_in_flight_extended || server.pending_extended_copy_sync;
+        let has_buffered_extended = !self.buffer.is_empty()
+            && (!server.in_copy_mode() || server.in_extended_copy_mode())
+            && !server.ignore_till_sync();
+        let has_in_flight = server.has_in_flight_extended
+            || server.pending_extended_copy_sync
+            || server.in_extended_copy_mode();
 
         // Fast hot path: no in-flight or buffered extended messages -> original
         // 3-level strategy with zero extra syscalls.
@@ -300,7 +303,9 @@ where
                 .map(NextClientMessage::Message);
         }
 
-        let watch_server = server.has_in_flight_extended || server.pending_extended_copy_sync;
+        let watch_server = server.has_in_flight_extended
+            || server.pending_extended_copy_sync
+            || server.in_extended_copy_mode();
 
         // If the backend already has a complete framed message sitting inside `ServerStream`
         // (or decrypted inside `TlsStream`), drain it immediately instead of awaiting raw
@@ -343,13 +348,17 @@ where
                             .await?;
                         log_client_to_server(&self.addr_str, server.get_process_id(), &self.buffer);
                         self.buffer.clear();
-                        server.has_in_flight_extended = true;
+                        if !server.in_copy_mode() {
+                            server.has_in_flight_extended = true;
+                        }
                     }
                 }
             }
         }
 
-        let watch_server = server.has_in_flight_extended || server.pending_extended_copy_sync;
+        let watch_server = server.has_in_flight_extended
+            || server.pending_extended_copy_sync
+            || server.in_extended_copy_mode();
 
         // Re-check `ServerStream` after potential flush before parking in select!.
         if watch_server && server.has_complete_buffered_frame().await {
@@ -682,7 +691,8 @@ where
                     .send_and_flush_timeout(&self.buffer, Duration::from_secs(5))
                     .await
                 {
-                    if matches!(err, Error::FlushTimeout) {
+                    if matches!(err, Error::FlushTimeout) && server.in_flight_large_frame.is_none()
+                    {
                         let _ = error_response_terminal(
                             &mut self.write,
                             "pooler is shut down now (flush timeout: server did not accept data within the timeout period)",
@@ -800,6 +810,11 @@ where
         message: &BytesMut,
         server: &mut Server,
     ) -> Result<TransactionAction, Error> {
+        if server.ignore_till_sync() {
+            // Backend already aborted extended COPY IN with an early ErrorResponse
+            // and discards incoming messages until Sync (`postgres.c:4839`).
+            return Ok(TransactionAction::Continue);
+        }
         self.ensure_copy_mode(server)?;
         self.buffer.put(&message[..]);
 
@@ -820,6 +835,12 @@ where
         message: &BytesMut,
         server: &mut Server,
     ) -> Result<TransactionAction, Error> {
+        if server.ignore_till_sync() {
+            // Backend already aborted extended COPY IN with an early ErrorResponse
+            // and discards CopyDone/CopyFail until Sync (`postgres.c:4839`).
+            self.buffer.clear();
+            return Ok(TransactionAction::Continue);
+        }
         self.ensure_copy_mode(server)?;
         let is_extended_copy = server.in_extended_copy_mode();
         // We may already have some copy data in the buffer, add this message to buffer
@@ -1295,6 +1316,7 @@ where
                             match self.wait_for_next_message(server).await {
                                 Ok(NextClientMessage::Message(msg)) => msg,
                                 Ok(NextClientMessage::ServerReadable) => {
+                                    let was_extended_copy = server.in_extended_copy_mode();
                                     match server
                                         .recv_available(
                                             &mut self.write,
@@ -1325,10 +1347,29 @@ where
                                             self.release();
                                             return Ok(());
                                         }
+                                        Ok(ServerAvailable::MidFrameClosed) => {
+                                            warn!(
+                                                "[{}@{} #c{}] server died mid-large-frame while pipelining pid={}",
+                                                self.username,
+                                                self.pool_name,
+                                                self.connection_id,
+                                                server.get_process_id()
+                                            );
+                                            server.mark_bad(
+                                                "server closed mid-large-frame while pipelining",
+                                            );
+                                            self.stats.disconnect();
+                                            self.connected_to_server = false;
+                                            self.release();
+                                            return Ok(());
+                                        }
                                         Ok(ServerAvailable::Messages(mut response)) => {
                                             if !self.prepared.batch_operations.is_empty() {
                                                 response =
                                                     self.process_batch_responses(response, false);
+                                            }
+                                            if was_extended_copy && server.ignore_till_sync() {
+                                                self.buffer.clear();
                                             }
                                             if server.in_copy_mode() {
                                                 server.mark_extended_copy_mode();
@@ -1406,20 +1447,28 @@ where
                                     );
                                     server
                                         .mark_bad("server closed while client idle in transaction");
-                                    let _ = error_response(
-                                        &mut self.write,
-                                        "server closed the connection unexpectedly while client was idle in transaction",
-                                        "08006",
-                                    )
-                                    .await;
+                                    if server.in_flight_large_frame.is_none() {
+                                        let _ = error_response(
+                                            &mut self.write,
+                                            "server closed the connection unexpectedly while client was idle in transaction",
+                                            "08006",
+                                        )
+                                        .await;
+                                    }
                                     self.stats.disconnect();
                                     self.connected_to_server = false;
                                     self.release();
                                     return Ok(());
                                 }
                                 Err(err) => {
+                                    let mid_large_frame = server.in_flight_large_frame.is_some();
                                     self.stats.disconnect();
                                     self.connected_to_server = false;
+                                    if mid_large_frame {
+                                        server.mark_bad("client error mid-large-frame");
+                                        self.release();
+                                        return Err(err);
+                                    }
                                     server.checkin_cleanup().await?;
                                     self.release();
                                     return self.process_error(err).await;
@@ -1463,7 +1512,11 @@ where
 
                         // Terminate
                         'X' => {
-                            server.checkin_cleanup().await?;
+                            if server.in_flight_large_frame.is_some() {
+                                server.mark_bad("client terminated mid-large-frame");
+                            } else {
+                                server.checkin_cleanup().await?;
+                            }
                             self.stats.disconnect();
                             self.connected_to_server = false;
                             self.release();
@@ -1601,7 +1654,7 @@ where
             .send_and_flush_timeout(message, Duration::from_secs(5))
             .await
         {
-            if matches!(err, Error::FlushTimeout) {
+            if matches!(err, Error::FlushTimeout) && server.in_flight_large_frame.is_none() {
                 // Send ErrorResponse to client before closing connection.
                 // Without this, the client gets a bare TCP RST which causes
                 // "protocol violation" in drivers like Npgsql.

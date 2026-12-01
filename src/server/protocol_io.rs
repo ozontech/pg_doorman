@@ -56,8 +56,12 @@ fn streaming_kind(code_u8: u8) -> &'static str {
 pub(crate) enum ServerAvailable {
     /// Socket readiness was spurious (no bytes currently available).
     WouldBlock,
-    /// Backend closed the connection (EOF).
+    /// Backend closed the connection (EOF) at a clean message boundary.
     Closed,
+    /// Backend closed the connection mid-frame after a prior `LargeChunk` had already
+    /// written the 5-byte frame header (and partial payload) to the client stream.
+    /// Caller MUST close the client stream without writing any PostgreSQL frame.
+    MidFrameClosed,
     /// One or more complete PostgreSQL backend messages were received.
     Messages(BytesMut),
     /// Bounded chunk of an in-flight large `'D'`/`'d'`/`'V'` streaming frame.
@@ -432,7 +436,9 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
         ));
     }
 
-    // Exit COPY mode on error
+    // Exit COPY mode on error; remember if extended COPY IN was active so
+    // `ignore_till_sync` and `pending_extended_copy_sync` stay armed until Sync.
+    let was_extended_copy = server.in_extended_copy_mode();
     if server.in_copy_mode() {
         server.copy_mode = CopyMode::None;
     }
@@ -456,7 +462,14 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
 
     // Handle async/pipeline mode errors: PostgreSQL sets `ignore_till_sync = true`
     // (postgres.c:4578) and discards all subsequent extended messages until Sync.
-    if server.is_async() || server.has_in_flight_extended || server.pending_extended_copy_sync {
+    if server.is_async()
+        || server.has_in_flight_extended
+        || server.pending_extended_copy_sync
+        || was_extended_copy
+    {
+        if was_extended_copy {
+            server.pending_extended_copy_sync = true;
+        }
         server.ignore_till_sync = true;
         server.data_available = false;
         server.cleanup_state.needs_cleanup();
@@ -1063,7 +1076,7 @@ where
                 );
                 server.in_flight_large_frame = None;
                 server.mark_bad("unexpected EOF mid-large-frame while pipelining");
-                Ok(ServerAvailable::Closed)
+                Ok(ServerAvailable::MidFrameClosed)
             }
             Ok(Some(n)) => {
                 state.remaining_payload -= n;
@@ -1095,7 +1108,7 @@ where
                 );
                 server.in_flight_large_frame = None;
                 server.mark_bad(&format!("server read error mid-large-frame: {err}"));
-                Err(Error::SocketError(format!(
+                Err(Error::ProtocolSyncError(format!(
                     "Error streaming large server frame: {err:?}"
                 )))
             }
