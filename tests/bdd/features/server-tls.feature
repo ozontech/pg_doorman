@@ -532,3 +532,98 @@ Feature: Server-side TLS connections
     And we send SimpleQuery "SELECT 1" to session "s1" and store response
     Then session "s1" should receive DataRow with "1"
     When we close session "s1"
+  @server-tls-idle-in-transaction-alive
+  Scenario: TLS backend survives >100ms idle in transaction without false 08006
+    Given PostgreSQL started with options "-c ssl=on -c ssl_cert_file=${PG_SSL_CERT} -c ssl_key_file=${PG_SSL_KEY}" and pg_hba.conf:
+      """
+      hostssl all all 127.0.0.1/32 trust
+      hostnossl all all 127.0.0.1/32 trust
+      """
+    And fixtures from "tests/fixture.sql" applied
+    And pg_doorman started with config:
+      """
+      [general]
+      host = "127.0.0.1"
+      port = ${DOORMAN_PORT}
+      admin_username = "admin"
+      admin_password = "admin"
+      server_tls_mode = "verify-ca"
+      server_tls_ca_cert = "${PG_SSL_CA_CERT}"
+      server_lifetime = 60000
+      server_idle_check_timeout = 0
+      pg_hba.content = "host all all 127.0.0.1/32 trust"
+
+      [pools.example_db]
+      server_host = "127.0.0.1"
+      server_port = ${PG_PORT}
+      pool_mode = "transaction"
+
+      [[pools.example_db.users]]
+      username = "example_user_1"
+      password = ""
+      pool_size = 1
+      """
+    When we create session "s1" to pg_doorman as "example_user_1" with password "" and database "example_db"
+    When we send SimpleQuery "BEGIN" to session "s1" without waiting
+    Then we read SimpleQuery response from session "s1" within 2000ms
+    When we send SimpleQuery "SELECT 1" to session "s1" without waiting
+    Then we read SimpleQuery response from session "s1" within 2000ms
+    # Exceed the 100ms idle-in-transaction check_server_alive threshold
+    When we sleep for 250 milliseconds
+    When we send SimpleQuery "SELECT 42" to session "s1" without waiting
+    Then we read SimpleQuery response from session "s1" within 2000ms
+    Then session "s1" should receive DataRow with "42"
+    When we send SimpleQuery "COMMIT" to session "s1" without waiting
+    Then we read SimpleQuery response from session "s1" within 2000ms
+    When we close session "s1"
+
+  @server-tls-idle-in-transaction-killed
+  Scenario: Killed TLS backend during idle in transaction still releases pool slot
+    Given PostgreSQL started with options "-c ssl=on -c ssl_cert_file=${PG_SSL_CERT} -c ssl_key_file=${PG_SSL_KEY}" and pg_hba.conf:
+      """
+      hostssl all all 127.0.0.1/32 trust
+      hostnossl all all 127.0.0.1/32 trust
+      """
+    And fixtures from "tests/fixture.sql" applied
+    And pg_doorman started with config:
+      """
+      [general]
+      host = "127.0.0.1"
+      port = ${DOORMAN_PORT}
+      admin_username = "admin"
+      admin_password = "admin"
+      server_tls_mode = "verify-ca"
+      server_tls_ca_cert = "${PG_SSL_CA_CERT}"
+      server_lifetime = 60000
+      server_idle_check_timeout = 0
+      pg_hba.content = "host all all 127.0.0.1/32 trust"
+
+      [pools.example_db]
+      server_host = "127.0.0.1"
+      server_port = ${PG_PORT}
+      pool_mode = "transaction"
+
+      [[pools.example_db.users]]
+      username = "example_user_1"
+      password = ""
+      pool_size = 1
+
+      [[pools.example_db.users]]
+      username = "postgres"
+      password = ""
+      pool_size = 2
+      """
+    When we create session "victim" to pg_doorman as "example_user_1" with password "" and database "example_db"
+    When we send SimpleQuery "SELECT pg_backend_pid()" to session "victim" and store backend_pid as "victim_pid"
+    When we send SimpleQuery "BEGIN" to session "victim" without waiting
+    Then we read SimpleQuery response from session "victim" within 2000ms
+    When we send SimpleQuery "SELECT 1" to session "victim" without waiting
+    Then we read SimpleQuery response from session "victim" within 2000ms
+    When we create session "killer" to pg_doorman as "postgres" with password "" and database "example_db"
+    When we terminate backend "victim_pid" from session "victim" via session "killer"
+    When we sleep for 500 milliseconds
+    When we send SimpleQuery "SELECT 1" to session "victim" expecting connection close
+    When we create session "client2" to pg_doorman as "example_user_1" with password "" and database "example_db"
+    When we send SimpleQuery "SELECT 2" to session "client2" without waiting
+    Then we read SimpleQuery response from session "client2" within 5000ms
+    Then session "client2" should receive DataRow with "2"
