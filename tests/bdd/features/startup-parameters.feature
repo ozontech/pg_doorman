@@ -622,6 +622,17 @@ Feature: Per-pool startup_parameters
       username = "example_user_1"
       password = ""
       pool_size = 2
+
+      [pools.example_user_1]
+      server_host = "127.0.0.1"
+      server_port = ${PG_PORT}
+      server_database = "example_db"
+      pool_mode = "transaction"
+
+      [[pools.example_user_1.users]]
+      username = "example_user_1"
+      password = ""
+      pool_size = 2
       """
     When I run shell command:
       """
@@ -629,37 +640,40 @@ Feature: Per-pool startup_parameters
       import socket, struct, sys
 
       port = int(sys.argv[1])
-      params = b"user\x00example_user_1\x00database\x00example_db\x00options\x00\x00\x00"
-      startup = struct.pack("!ii", 8 + len(params), 196608) + params
-      with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
-          s.sendall(startup)
-          buf = bytearray()
-          while True:
-              chunk = s.recv(4096)
-              assert chunk, "unexpected EOF during startup with empty options"
-              buf.extend(chunk)
-              pos = 0
-              ready = False
-              while len(buf) - pos >= 5:
-                  tag = chr(buf[pos])
-                  ln = struct.unpack_from("!i", buf, pos + 1)[0]
-                  if len(buf) - pos < 1 + ln:
+      for params in (
+          b"user\x00example_user_1\x00database\x00example_db\x00options\x00\x00\x00",
+          b"user\x00example_user_1\x00database\x00\x00options\x00\x00\x00",
+      ):
+          startup = struct.pack("!ii", 8 + len(params), 196608) + params
+          with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+              s.sendall(startup)
+              buf = bytearray()
+              while True:
+                  chunk = s.recv(4096)
+                  assert chunk, "unexpected EOF during startup with empty parameter"
+                  buf.extend(chunk)
+                  pos = 0
+                  ready = False
+                  while len(buf) - pos >= 5:
+                      tag = chr(buf[pos])
+                      ln = struct.unpack_from("!i", buf, pos + 1)[0]
+                      if len(buf) - pos < 1 + ln:
+                          break
+                      assert tag != "E", f"unexpected ErrorResponse: {bytes(buf[pos:pos+1+ln])!r}"
+                      if tag == "Z":
+                          ready = True
+                      pos += 1 + ln
+                  del buf[:pos]
+                  if ready:
                       break
-                  assert tag != "E", f"unexpected ErrorResponse: {bytes(buf[pos:pos+1+ln])!r}"
-                  if tag == "Z":
-                      ready = True
-                  pos += 1 + ln
-              del buf[:pos]
-              if ready:
-                  break
-          q = b"SELECT 1\x00"
-          s.sendall(b"Q" + struct.pack("!i", 4 + len(q)) + q)
-          out = bytearray()
-          while b"Z\x00\x00\x00\x05I" not in out:
-              c = s.recv(4096)
-              assert c, "unexpected EOF reading SELECT 1"
-              out.extend(c)
-          assert b"1" in out
+              q = b"SELECT 1\x00"
+              s.sendall(b"Q" + struct.pack("!i", 4 + len(q)) + q)
+              out = bytearray()
+              while b"Z\x00\x00\x00\x05I" not in out:
+                  c = s.recv(4096)
+                  assert c, "unexpected EOF reading SELECT 1"
+                  out.extend(c)
+              assert b"1" in out
       print("EMPTY_OPTIONS_OK")
       PY
       """

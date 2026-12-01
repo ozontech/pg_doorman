@@ -329,12 +329,15 @@ pub fn parse_params(bytes: BytesMut) -> Result<HashMap<String, String>, Error> {
 /// Parse StartupMessage parameters.
 /// e.g. user, database, application_name, etc.
 pub fn parse_startup(bytes: BytesMut) -> Result<HashMap<String, String>, Error> {
-    let result = parse_params(bytes)?;
+    let mut result = parse_params(bytes)?;
 
-    // Minimum required parameters
-    // I want to have the user at the very minimum, according to the protocol spec.
-    if !result.contains_key("user") {
+    // Minimum required parameters: PostgreSQL `ProcessStartupPacket` rejects an
+    // omitted or empty `user`, and defaults an explicitly empty `database` to `user`.
+    let Some(user) = result.get("user").filter(|u| !u.is_empty()).cloned() else {
         return Err(Error::ClientBadStartup);
+    };
+    if matches!(result.get("database"), Some(db) if db.is_empty()) {
+        let _ = result.insert("database".to_string(), user);
     }
 
     Ok(result)

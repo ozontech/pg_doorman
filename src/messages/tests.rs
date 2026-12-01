@@ -10,8 +10,7 @@ use crate::errors::Error;
 use crate::messages::protocol::row_description;
 use crate::messages::{
     data_row, data_row_nullable, error_message, parse_params, parse_startup, ready_for_query,
-    DataType,
-    PgErrorMsg,
+    DataType, PgErrorMsg,
 };
 
 #[allow(dead_code)]
@@ -138,6 +137,23 @@ fn test_parse_startup_empty_value_at_end_before_terminator() {
     assert_eq!(params.len(), 2);
     assert_eq!(params.get("user").map(String::as_str), Some("postgres"));
     assert_eq!(params.get("options").map(String::as_str), Some(""));
+}
+
+#[test]
+fn test_parse_startup_empty_database_defaults_to_user_and_empty_user_rejected() {
+    let mut bytes = BytesMut::new();
+    bytes.put_slice(b"user\0my-user\0database\0\0options\0\0\0");
+    let params = parse_startup(bytes).expect("empty database must normalize to user");
+    assert_eq!(params.get("user").map(String::as_str), Some("my-user"));
+    assert_eq!(params.get("database").map(String::as_str), Some("my-user"));
+    assert_eq!(params.get("options").map(String::as_str), Some(""));
+
+    let mut empty_user = BytesMut::new();
+    empty_user.put_slice(b"user\0\0database\0testdb\0\0");
+    assert!(matches!(
+        parse_startup(empty_user),
+        Err(Error::ClientBadStartup)
+    ));
 }
 
 #[test]

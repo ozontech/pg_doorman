@@ -231,6 +231,29 @@ pub async fn startup_tls(
     }
 }
 
+fn resolve_startup_identity(
+    parameters: &std::collections::HashMap<String, String>,
+) -> Result<(&str, String), Error> {
+    // Match PostgreSQL `ProcessStartupPacket` (`backend_startup.c`): an omitted or
+    // empty `user` is rejected, and an omitted or empty `database` defaults to `user`.
+    let username = match parameters.get("user").filter(|u| !u.is_empty()) {
+        Some(user) => user.as_str(),
+        None => {
+            return Err(Error::ClientError(
+                "Missing 'user' parameter in connection string. Please specify a username in your connection string.".into(),
+            ))
+        }
+    };
+
+    let pool_name = parameters
+        .get("database")
+        .filter(|d| !d.is_empty())
+        .map_or(username, String::as_str)
+        .to_string();
+
+    Ok((username, pool_name))
+}
+
 impl<S, T> Client<S, T>
 where
     S: tokio::io::AsyncRead + std::marker::Unpin,
@@ -262,21 +285,7 @@ where
         };
         let use_tls = transport.is_tls();
         let parameters = parse_startup(bytes)?;
-
-        // This parameter is mandatory by the protocol.
-        let username_from_parameters = match parameters.get("user") {
-            Some(user) => user,
-            None => {
-                return Err(Error::ClientError(
-                    "Missing 'user' parameter in connection string. Please specify a username in your connection string.".into(),
-                ))
-            }
-        };
-
-        let pool_name = parameters
-            .get("database")
-            .unwrap_or(username_from_parameters)
-            .to_string();
+        let (username_from_parameters, pool_name) = resolve_startup_identity(&parameters)?;
 
         let application_name = match parameters.get("application_name") {
             Some(application_name) => application_name,
@@ -638,5 +647,27 @@ mod tests {
                 "expected ClientBadStartup for len={bad_len}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_startup_identity_defaults_empty_database_and_rejects_empty_user() {
+        let mut payload = BytesMut::new();
+        payload.extend_from_slice(b"user\0app_user\0database\0\0options\0\0\0");
+        let params = parse_startup(payload).unwrap();
+        assert_eq!(params.get("options").map(String::as_str), Some(""));
+        let (user, pool_name) = resolve_startup_identity(&params).unwrap();
+        assert_eq!(user, "app_user");
+        assert_eq!(pool_name, "app_user");
+
+        let mut raw = std::collections::HashMap::new();
+        raw.insert("user".to_string(), "app_user".to_string());
+        raw.insert("database".to_string(), String::new());
+        let (user2, pool2) = resolve_startup_identity(&raw).unwrap();
+        assert_eq!(user2, "app_user");
+        assert_eq!(pool2, "app_user");
+
+        raw.insert("user".to_string(), String::new());
+        let err = resolve_startup_identity(&raw).unwrap_err();
+        assert!(matches!(err, Error::ClientError(_)));
     }
 }
