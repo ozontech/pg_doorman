@@ -9,8 +9,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::errors::Error;
 use crate::messages::protocol::row_description;
 use crate::messages::{
-    data_row, data_row_nullable, error_message, parse_startup, ready_for_query, DataType,
-    PgErrorMsg,
+    data_row, data_row_nullable, error_message, parse_params, parse_startup, ready_for_query,
+    DataType, PgErrorMsg,
 };
 
 #[allow(dead_code)]
@@ -103,6 +103,107 @@ fn test_parse_startup_missing_user() {
         Err(Error::ClientBadStartup) => {}
         _ => panic!("Expected ClientBadStartup error"),
     }
+}
+
+#[test]
+fn test_parse_startup_empty_parameter_value_libpq_issue_274() {
+    let mut bytes = BytesMut::new();
+    bytes.put_slice(b"user\0my-user\0");
+    bytes.put_slice(b"database\0my-database\0");
+    bytes.put_slice(b"options\0\0");
+    bytes.put_slice(b"client_encoding\0UTF8\0");
+    bytes.put_u8(0); // list terminator
+
+    let params = parse_startup(bytes).expect("empty parameter value must be accepted");
+    assert_eq!(params.len(), 4);
+    assert_eq!(params.get("user").map(String::as_str), Some("my-user"));
+    assert_eq!(
+        params.get("database").map(String::as_str),
+        Some("my-database")
+    );
+    assert_eq!(params.get("options").map(String::as_str), Some(""));
+    assert_eq!(
+        params.get("client_encoding").map(String::as_str),
+        Some("UTF8")
+    );
+}
+
+#[test]
+fn test_parse_startup_empty_value_at_end_before_terminator() {
+    let mut bytes = BytesMut::new();
+    bytes.put_slice(b"user\0postgres\0options\0\0\0");
+
+    let params = parse_startup(bytes).expect("trailing empty value before terminator must succeed");
+    assert_eq!(params.len(), 2);
+    assert_eq!(params.get("user").map(String::as_str), Some("postgres"));
+    assert_eq!(params.get("options").map(String::as_str), Some(""));
+}
+
+#[test]
+fn test_parse_startup_empty_database_defaults_to_user_and_empty_user_rejected() {
+    let mut bytes = BytesMut::new();
+    bytes.put_slice(b"user\0my-user\0database\0\0options\0\0\0");
+    let params = parse_startup(bytes).expect("empty database must normalize to user");
+    assert_eq!(params.get("user").map(String::as_str), Some("my-user"));
+    assert_eq!(params.get("database").map(String::as_str), Some("my-user"));
+    assert_eq!(params.get("options").map(String::as_str), Some(""));
+
+    let mut empty_user = BytesMut::new();
+    empty_user.put_slice(b"user\0\0database\0testdb\0\0");
+    assert!(matches!(
+        parse_startup(empty_user),
+        Err(Error::ClientBadStartup)
+    ));
+}
+
+#[test]
+fn test_parse_params_rejects_unterminated_key_or_value_without_panic() {
+    let mut missing_key_nul = BytesMut::new();
+    missing_key_nul.put_slice(b"user\0postgres\0key");
+    assert!(matches!(
+        parse_params(missing_key_nul),
+        Err(Error::ProtocolSyncError(_))
+    ));
+
+    let mut missing_val_nul = BytesMut::new();
+    missing_val_nul.put_slice(b"user\0postgres");
+    assert!(matches!(
+        parse_params(missing_val_nul),
+        Err(Error::ProtocolSyncError(_))
+    ));
+}
+
+#[test]
+fn test_parse_params_rejects_trailing_bytes_after_terminator_and_invalid_utf8() {
+    let mut trailing = BytesMut::new();
+    trailing.put_slice(b"user\0postgres\0\0extra\0val\0");
+    assert!(matches!(
+        parse_params(trailing),
+        Err(Error::ProtocolSyncError(_))
+    ));
+
+    let mut bad_utf8 = BytesMut::new();
+    bad_utf8.put_slice(b"user\0\xff\xfe\0\0");
+    assert!(matches!(
+        parse_params(bad_utf8),
+        Err(Error::ProtocolSyncError(_))
+    ));
+
+    // Missing final list terminator ('\0') after valid pair must fail closed (PG backend_startup.c).
+    let mut missing_list_term = BytesMut::new();
+    missing_list_term.put_slice(b"user\0postgres\0");
+    assert!(matches!(
+        parse_params(missing_list_term),
+        Err(Error::ProtocolSyncError(_))
+    ));
+
+    // Odd key without value followed by list terminator ('\0') must NOT be misparsed as empty value.
+    let mut odd_key_plus_term = BytesMut::new();
+    odd_key_plus_term.put_slice(b"user\0\0");
+    assert!(matches!(
+        parse_params(odd_key_plus_term),
+        Err(Error::ProtocolSyncError(_))
+    ));
 }
 
 #[test]

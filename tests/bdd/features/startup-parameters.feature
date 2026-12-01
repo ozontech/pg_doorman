@@ -593,3 +593,89 @@ Feature: Per-pool startup_parameters
       min_interval = "0s"
       """
     Then psql query "SHOW plan_cache_mode" via pg_doorman as user "sp_jsonb_user" to database "postgres" with password "jsonb_pass" returns "force_custom_plan"
+  # Issue #274: lib/pq v1.11.1+ sends an empty `options\0\0` parameter in
+  # StartupMessage. pg_doorman must accept empty parameter values while still
+  # rejecting malformed pre-auth frames without panicking.
+  Scenario: StartupMessage with empty options parameter value succeeds
+    Given PostgreSQL started with pg_hba.conf:
+      """
+      local   all             all                                     trust
+      host    all             all             127.0.0.1/32            trust
+      host    all             all             ::1/128                 trust
+      """
+    And fixtures from "tests/fixture.sql" applied
+    And pg_doorman started with config:
+      """
+      [general]
+      host = "127.0.0.1"
+      port = ${DOORMAN_PORT}
+      admin_username = "admin"
+      admin_password = "admin"
+      pg_hba.content = "host all all 127.0.0.1/32 trust"
+
+      [pools.example_db]
+      server_host = "127.0.0.1"
+      server_port = ${PG_PORT}
+      pool_mode = "transaction"
+
+      [[pools.example_db.users]]
+      username = "example_user_1"
+      password = ""
+      pool_size = 2
+
+      [pools.example_user_1]
+      server_host = "127.0.0.1"
+      server_port = ${PG_PORT}
+      server_database = "example_db"
+      pool_mode = "transaction"
+
+      [[pools.example_user_1.users]]
+      username = "example_user_1"
+      password = ""
+      pool_size = 2
+      """
+    When I run shell command:
+      """
+      python3 - "${DOORMAN_PORT}" <<'PY'
+      import socket, struct, sys
+
+      port = int(sys.argv[1])
+      for params in (
+          b"user\x00example_user_1\x00database\x00example_db\x00options\x00\x00\x00",
+          b"user\x00example_user_1\x00database\x00\x00options\x00\x00\x00",
+      ):
+          startup = struct.pack("!ii", 8 + len(params), 196608) + params
+          with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+              s.sendall(startup)
+              buf = bytearray()
+              while True:
+                  chunk = s.recv(4096)
+                  assert chunk, "unexpected EOF during startup with empty parameter"
+                  buf.extend(chunk)
+                  pos = 0
+                  ready = False
+                  while len(buf) - pos >= 5:
+                      tag = chr(buf[pos])
+                      ln = struct.unpack_from("!i", buf, pos + 1)[0]
+                      if len(buf) - pos < 1 + ln:
+                          break
+                      assert tag != "E", f"unexpected ErrorResponse: {bytes(buf[pos:pos+1+ln])!r}"
+                      if tag == "Z":
+                          ready = True
+                      pos += 1 + ln
+                  del buf[:pos]
+                  if ready:
+                      break
+              q = b"SELECT 1\x00"
+              s.sendall(b"Q" + struct.pack("!i", 4 + len(q)) + q)
+              out = bytearray()
+              while b"Z\x00\x00\x00\x05I" not in out:
+                  c = s.recv(4096)
+                  assert c, "unexpected EOF reading SELECT 1"
+                  out.extend(c)
+              assert b"1" in out
+      print("EMPTY_OPTIONS_OK")
+      PY
+      """
+    Then the command should succeed
+    And the command output should contain "EMPTY_OPTIONS_OK"

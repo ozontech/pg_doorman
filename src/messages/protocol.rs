@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::messages::constants::SCRAM_SHA_256;
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 use md5::{Digest, Md5};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -247,42 +247,80 @@ pub async fn ssl_request(stream: &mut tokio::net::TcpStream) -> Result<(), Error
     }
 }
 
-/// Parse the params the server sends as a key/value format.
-pub fn parse_params(mut bytes: BytesMut) -> Result<HashMap<String, String>, Error> {
+/// Parse startup parameters formatted as PostgreSQL NUL-terminated key/value pairs.
+///
+/// Protocol rules (`postgres/src/backend/tcop/backend_startup.c:ProcessStartupPacket`):
+/// - Each entry consists of a non-empty NUL-terminated parameter name followed by a
+///   NUL-terminated parameter value (which may be empty, e.g. `options\0\0`).
+/// - An empty parameter name (`\0`) marks the end of the parameter list; no trailing
+///   bytes may follow the terminator.
+/// - Missing NUL terminators, odd key-without-value entries, empty lists, or invalid
+///   UTF-8 are rejected fail-closed with `Error::ProtocolSyncError` (never panicking).
+pub fn parse_params(bytes: BytesMut) -> Result<HashMap<String, String>, Error> {
+    let slice = bytes.as_ref();
     let mut result = HashMap::new();
-    let mut buf = Vec::new();
-    let mut tmp = String::new();
+    let mut pos = 0usize;
+    let mut saw_terminator = false;
 
-    while bytes.has_remaining() {
-        let mut c = bytes.get_u8();
-
-        // Null-terminated C-strings.
-        while c != 0 {
-            tmp.push(c as char);
-            c = bytes.get_u8();
+    while pos < slice.len() {
+        // An empty parameter name ('\0') terminates the startup parameter list.
+        if slice[pos] == 0 {
+            if pos + 1 != slice.len() {
+                return Err(Error::ProtocolSyncError(
+                    "Invalid client startup message: trailing bytes after parameter list terminator"
+                        .to_string(),
+                ));
+            }
+            saw_terminator = true;
+            break;
         }
 
-        if !tmp.is_empty() {
-            buf.push(tmp.clone());
-            tmp.clear();
+        let Some(key_rel_end) = slice[pos..].iter().position(|&b| b == 0) else {
+            return Err(Error::ProtocolSyncError(
+                "Invalid client startup message: unterminated parameter name".to_string(),
+            ));
+        };
+        let key_bytes = &slice[pos..pos + key_rel_end];
+        let key = std::str::from_utf8(key_bytes).map_err(|_| {
+            Error::ProtocolSyncError(
+                "Invalid client startup message: parameter name is not valid UTF-8".to_string(),
+            )
+        })?;
+        pos += key_rel_end + 1;
+
+        if pos >= slice.len() {
+            return Err(Error::ProtocolSyncError(format!(
+                "Invalid client startup message: parameter '{key}' is missing its value"
+            )));
         }
+
+        let Some(val_rel_end) = slice[pos..].iter().position(|&b| b == 0) else {
+            return Err(Error::ProtocolSyncError(format!(
+                "Invalid client startup message: unterminated value for parameter '{key}'"
+            )));
+        };
+        let val_bytes = &slice[pos..pos + val_rel_end];
+        let value = std::str::from_utf8(val_bytes).map_err(|_| {
+            Error::ProtocolSyncError(format!(
+                "Invalid client startup message: value for parameter '{key}' is not valid UTF-8"
+            ))
+        })?;
+        pos += val_rel_end + 1;
+
+        let _ = result.insert(key.to_string(), value.to_string());
     }
 
-    // Expect pairs of name and value
-    // and at least one pair to be present.
-    if buf.len() % 2 != 0 || buf.len() < 2 {
-        return Err(Error::ProtocolSyncError(format!(
-            "Invalid client startup message: Expected key-value pairs, but received {} parameters",
-            buf.len()
-        )));
+    if !saw_terminator {
+        return Err(Error::ProtocolSyncError(
+            "Invalid client startup message: missing final NUL parameter list terminator"
+                .to_string(),
+        ));
     }
 
-    let mut i = 0;
-    while i < buf.len() {
-        let name = buf[i].clone();
-        let value = buf[i + 1].clone();
-        let _ = result.insert(name, value);
-        i += 2;
+    if result.is_empty() {
+        return Err(Error::ProtocolSyncError(
+            "Invalid client startup message: expected at least one key-value pair".to_string(),
+        ));
     }
 
     Ok(result)
@@ -291,12 +329,15 @@ pub fn parse_params(mut bytes: BytesMut) -> Result<HashMap<String, String>, Erro
 /// Parse StartupMessage parameters.
 /// e.g. user, database, application_name, etc.
 pub fn parse_startup(bytes: BytesMut) -> Result<HashMap<String, String>, Error> {
-    let result = parse_params(bytes)?;
+    let mut result = parse_params(bytes)?;
 
-    // Minimum required parameters
-    // I want to have the user at the very minimum, according to the protocol spec.
-    if !result.contains_key("user") {
+    // Minimum required parameters: PostgreSQL `ProcessStartupPacket` rejects an
+    // omitted or empty `user`, and defaults an explicitly empty `database` to `user`.
+    let Some(user) = result.get("user").filter(|u| !u.is_empty()).cloned() else {
         return Err(Error::ClientBadStartup);
+    };
+    if matches!(result.get("database"), Some(db) if db.is_empty()) {
+        let _ = result.insert("database".to_string(), user);
     }
 
     Ok(result)
