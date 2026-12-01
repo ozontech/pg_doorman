@@ -210,3 +210,30 @@ Feature: Asynchronous Pipeline Protocol
     And we send Execute "" to both
     And we send Sync to both
     Then we should receive identical messages from both
+  @pipeline-fifteenth
+  Scenario: Named prepared statements with Flush and reuse in pipeline (#285, #288)
+    When we login to postgres and pg_doorman as "example_user_1" with password "" and database "example_db"
+    And we send Parse "pipe_s1" with query "SELECT $1::int + 1" to both
+    And we send Bind "" to "pipe_s1" with params "10" to both
+    And we send Execute "" to both
+    And we send Flush to both
+    And we send Parse "pipe_s2" with query "SELECT $1::int + 2" to both
+    And we send Bind "" to "pipe_s2" with params "20" to both
+    And we send Execute "" to both
+    And we send Bind "" to "pipe_s1" with params "30" to both
+    And we send Execute "" to both
+    And we send Sync to both
+    Then we should receive identical messages from both
+
+  @pipeline-sixteenth
+  Scenario: Mid-pipeline division-by-zero skips subsequent commands until Sync (#289)
+    When we login to postgres and pg_doorman as "example_user_1" with password "" and database "example_db"
+    And we send Parse "" with query "SELECT 1/0" to both
+    And we send Bind "" to "" with params "" to both
+    And we send Execute "" to both
+    And we send Parse "" with query "SELECT 42" to both
+    And we send Bind "" to "" with params "" to both
+    And we send Execute "" to both
+    And we send Sync to both
+    And we send SimpleQuery "SELECT 99" to both
+    Then we should receive identical messages from both
