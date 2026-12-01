@@ -220,6 +220,9 @@ where
             "Message length is too small: {len}"
         )));
     }
+    if len > MAX_MESSAGE_SIZE {
+        return Err(Error::MaxMessageSize);
+    }
 
     let total_len = len as usize + 1;
     shrink_reuse_buf(buf);
@@ -804,6 +807,23 @@ mod tests {
         assert_eq!(buf.len(), 0);
         // For read_buf (single-message pattern), split leaves remainder capacity.
         // Next reserve() will reuse or grow as needed. This is correct behavior.
+    }
+
+    #[tokio::test]
+    async fn read_message_body_reuse_rejects_oversized_length_before_alloc() {
+        let mut stream = Cursor::new(Vec::<u8>::new());
+        let mut buf = BytesMut::with_capacity(READ_BUF_DEFAULT_CAPACITY);
+        let cap_before = buf.capacity();
+
+        let err = read_message_body_reuse(&mut stream, &mut buf, b'E', MAX_MESSAGE_SIZE + 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::MaxMessageSize));
+        assert_eq!(
+            buf.capacity(),
+            cap_before,
+            "oversized message length must be rejected before reserving memory"
+        );
     }
 
     // =========================================================================

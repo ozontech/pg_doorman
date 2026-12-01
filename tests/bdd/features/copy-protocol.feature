@@ -185,3 +185,71 @@ Feature: COPY Protocol
     And we send SimpleQuery "ROLLBACK" to both
     And we send SimpleQuery "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE tablename = 'copy_rollback_test')" to both
     Then we should receive identical messages from both
+  @copy-protocol-extended-stdin
+  Scenario: COPY FROM STDIN over extended query protocol completes (#287)
+    When I run shell command:
+      """
+      python3 - "${DOORMAN_PORT}" <<'PY'
+      import socket, struct, sys
+
+      def frame(tag: bytes, payload: bytes) -> bytes:
+          return tag + struct.pack("!i", 4 + len(payload)) + payload
+
+      def recv_msg(sock, buf):
+          while True:
+              if len(buf) >= 5:
+                  ln = struct.unpack_from("!i", buf, 1)[0]
+                  if len(buf) >= 1 + ln:
+                      t = chr(buf[0])
+                      body = bytes(buf[5 : 1 + ln])
+                      del buf[: 1 + ln]
+                      return t, body
+              c = sock.recv(4096)
+              assert c, "unexpected EOF"
+              buf.extend(c)
+
+      port = int(sys.argv[1])
+      params = b"user\x00example_user_1\x00database\x00example_db\x00\x00"
+      with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+          s.sendall(struct.pack("!ii", 8 + len(params), 196608) + params)
+          buf = bytearray()
+          while True:
+              t, _ = recv_msg(s, buf)
+              if t == "Z":
+                  break
+          for sql in (b"BEGIN\x00", b"CREATE TEMP TABLE ext_copy_bdd(v int)\x00"):
+              s.sendall(frame(b"Q", sql))
+              while recv_msg(s, buf)[0] != "Z":
+                  pass
+          parse_p = b"\x00COPY ext_copy_bdd(v) FROM STDIN\x00\x00\x00"
+          bind_p = b"\x00\x00\x00\x00\x00\x00\x00\x00"
+          exec_p = b"\x00\x00\x00\x00\x00"
+          s.sendall(frame(b"P", parse_p) + frame(b"B", bind_p) + frame(b"E", exec_p) + frame(b"S", b""))
+          while True:
+              t, _ = recv_msg(s, buf)
+              assert t != "E", "unexpected error entering extended COPY IN"
+              if t == "G":
+                  break
+          s.sendall(frame(b"d", b"10\n20\n30\n") + frame(b"c", b"") + frame(b"S", b""))
+          saw_cc = False
+          while True:
+              t, body = recv_msg(s, buf)
+              if t == "C" and b"COPY 3" in body:
+                  saw_cc = True
+              if t == "Z":
+                  break
+          assert saw_cc, "missing COPY 3 CommandComplete"
+          s.sendall(frame(b"Q", b"SELECT SUM(v) FROM ext_copy_bdd; COMMIT;\x00"))
+          rows = []
+          while True:
+              t, body = recv_msg(s, buf)
+              if t == "D":
+                  rows.append(body)
+              if t == "Z":
+                  break
+          assert any(b"60" in r for r in rows), f"unexpected rows: {rows!r}"
+      print("EXTENDED_COPY_BDD_OK")
+      PY
+      """
+    Then the command should succeed
+    And the command output should contain "EXTENDED_COPY_BDD_OK"

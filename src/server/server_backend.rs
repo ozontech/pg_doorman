@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use bytes::{Buf, BufMut, BytesMut};
 use log::{error, info, warn};
 use lru::LruCache;
-use tokio::io::{AsyncReadExt, BufStream};
+use tokio::io::AsyncReadExt;
 
 use crate::auth::scram_client::ScramSha256;
 use crate::config::{get_config, tls, Address, BackendAuthMethod, User};
@@ -24,12 +24,36 @@ use crate::stats::ServerStats;
 use super::authentication::handle_authentication;
 use super::cleanup::CleanupState;
 use super::parameters::ServerParameters;
-use super::stream::{create_tcp_stream_inner, create_unix_stream_inner, StreamInner};
+use super::stream::{create_tcp_stream_inner, create_unix_stream_inner, ServerStream, StreamInner};
 use super::{prepared_statements, protocol_io, startup_cancel};
 
 /// Buffer flush threshold in bytes (8 KiB).
 /// When the buffer reaches this size, it will be flushed to avoid excessive memory usage.
 const BUFFER_FLUSH_THRESHOLD: usize = 8192;
+
+/// Active bounded-memory streaming state for an in-flight large `'D'`/`'d'`/`'V'`
+/// backend frame started inside `recv_available()`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InFlightLargeFrame {
+    pub(crate) code_u8: u8,
+    pub(crate) remaining_payload: usize,
+    pub(crate) forwarded_bytes: u64,
+}
+
+/// COPY sub-protocol state for the backend connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CopyMode {
+    #[default]
+    None,
+    /// COPY IN started from Simple Query ('Q').
+    /// After CopyDone/CopyFail, PostgreSQL immediately emits CommandComplete/Error + ReadyForQuery.
+    Simple,
+    /// COPY FROM STDIN started from Extended Query ('P'/'B'/'D'/'E' + 'S'/'H').
+    /// After CopyDone/CopyFail, PostgreSQL buffers CommandComplete/Error until the client sends Sync/Flush.
+    ExtendedIn,
+    /// COPY TO STDOUT (streaming server -> client, terminated by CommandComplete).
+    CopyOut,
+}
 
 /// Represents a connection to a PostgreSQL server (backend).
 ///
@@ -42,7 +66,7 @@ pub struct Server {
     pub(crate) address: Address,
 
     /// Buffered TCP or Unix socket stream for communication with the PostgreSQL server.
-    pub(crate) stream: BufStream<StreamInner>,
+    pub(crate) stream: ServerStream,
 
     /// Response buffer for accumulating server messages before forwarding them to the client.
     pub(crate) buffer: BytesMut,
@@ -68,9 +92,26 @@ pub struct Server {
     /// Set to false when ReadyForQuery message is received.
     pub(crate) data_available: bool,
 
-    /// COPY mode state: true when the server is in COPY IN or COPY OUT mode.
-    /// In this mode, data transfer follows a different protocol.
-    pub(crate) in_copy_mode: bool,
+    /// COPY mode state: None, Simple (Q / COPY OUT), or Extended (extended COPY IN).
+    pub(crate) copy_mode: CopyMode,
+
+    /// True after extended-protocol CopyDone/CopyFail was forwarded to PostgreSQL
+    /// and we are waiting for the client's Sync/Flush to drain CommandComplete/Error + ReadyForQuery.
+    pub(crate) pending_extended_copy_sync: bool,
+
+    /// Mirrors PostgreSQL backend `ignore_till_sync` (postgres.c:4578):
+    /// after ErrorResponse during extended/pipeline execution before Sync,
+    /// PostgreSQL discards all incoming messages until the next Sync ('S').
+    pub(crate) ignore_till_sync: bool,
+
+    /// True when buffered extended-protocol messages were flushed to PostgreSQL
+    /// before Sync/Flush (e.g. pipeline client paused), so the backend may emit
+    /// early ErrorResponse or streamed rows while we await the next client message.
+    pub(crate) has_in_flight_extended: bool,
+
+    /// Active chunked streaming state when `recv_available()` is forwarding a large
+    /// `'D'`/`'d'`/`'V'` frame (`> max_message_size`) without disabling `server_readable()`.
+    pub(crate) in_flight_large_frame: Option<InFlightLargeFrame>,
 
     /// Async mode state: true when using Flush messages instead of Sync.
     /// In async mode, the server doesn't wait for ReadyForQuery after each command.
@@ -385,7 +426,59 @@ impl Server {
     /// In COPY mode, data transfer follows a different protocol than normal queries.
     #[inline(always)]
     pub fn in_copy_mode(&self) -> bool {
-        self.in_copy_mode
+        self.copy_mode != CopyMode::None
+    }
+
+    /// Returns true if the server is in extended-query COPY FROM STDIN mode.
+    #[inline(always)]
+    pub(crate) fn in_extended_copy_mode(&self) -> bool {
+        self.copy_mode == CopyMode::ExtendedIn
+    }
+
+    /// Promote active Simple COPY IN mode to extended-query COPY IN mode.
+    /// Never promotes `CopyMode::CopyOut`.
+    #[inline(always)]
+    pub(crate) fn mark_extended_copy_mode(&mut self) {
+        if self.copy_mode == CopyMode::Simple {
+            self.copy_mode = CopyMode::ExtendedIn;
+        }
+    }
+
+    /// Clear COPY mode after forwarding extended CopyDone/CopyFail.
+    #[inline(always)]
+    pub(crate) fn exit_copy_mode(&mut self) {
+        self.copy_mode = CopyMode::None;
+    }
+
+    /// Returns true when PostgreSQL backend is discarding extended-query messages until Sync.
+    #[inline(always)]
+    pub(crate) fn ignore_till_sync(&self) -> bool {
+        self.ignore_till_sync
+    }
+
+    /// Clear `ignore_till_sync` after ReadyForQuery completes a Sync point.
+    #[inline(always)]
+    pub(crate) fn clear_ignore_till_sync(&mut self) {
+        self.ignore_till_sync = false;
+    }
+
+    /// Non-blockingly check whether `BufStream` already holds at least one complete
+    /// backend frame (or a flushed `ErrorResponse`) ready to be drained without blocking.
+    pub(crate) async fn has_complete_buffered_frame(&mut self) -> bool {
+        protocol_io::has_complete_buffered_frame(self).await
+    }
+
+    /// Drain any currently available complete messages from the backend socket
+    /// without blocking if no bytes are ready (safe for plain TCP, Unix, and TLS).
+    pub(crate) async fn recv_available<C>(
+        &mut self,
+        client_stream: C,
+        client_server_parameters: Option<&mut ServerParameters>,
+    ) -> Result<protocol_io::ServerAvailable, Error>
+    where
+        C: tokio::io::AsyncWrite + std::marker::Unpin,
+    {
+        protocol_io::recv_available(self, client_stream, client_server_parameters).await
     }
 
     /// Returns a string representation of the server address (host:port/database@user).
@@ -409,6 +502,28 @@ impl Server {
                 self.address.host, self.address.database, self.address.username
             )));
         }
+        if self.pending_extended_copy_sync
+            || self.ignore_till_sync
+            || self.has_in_flight_extended
+            || self.in_flight_large_frame.is_some()
+            || self.is_async()
+        {
+            warn!(
+                "[{}@{}] server returned with unsynced extended/pipeline state pid={} (copy_sync={}, ignore_till_sync={}, in_flight={}, async={})",
+                self.address.username,
+                self.address.pool_name,
+                self.process_id,
+                self.pending_extended_copy_sync,
+                self.ignore_till_sync,
+                self.has_in_flight_extended,
+                self.is_async()
+            );
+            self.mark_bad("returned with unsynced extended/pipeline state");
+            return Err(Error::ProtocolSyncError(format!(
+                "Protocol synchronization error: Server {} (database: {}, user: {}) was returned to the pool with unsynced extended protocol state.",
+                self.address.host, self.address.database, self.address.username
+            )));
+        }
         if self.is_data_available() {
             warn!(
                 "[{}@{}] server returned with data available pid={}",
@@ -420,7 +535,7 @@ impl Server {
                 self.address.host, self.address.database, self.address.username
             )));
         }
-        if !self.buffer.is_empty() {
+        if !self.buffer.is_empty() || self.stream.has_buffered_read_data() {
             warn!(
                 "[{}@{}] server returned with non-empty buffer pid={}",
                 self.address.username, self.address.pool_name, self.process_id
@@ -499,7 +614,11 @@ impl Server {
             self.cleanup_state.reset();
         }
         self.in_transaction = false;
-        self.in_copy_mode = false;
+        self.copy_mode = CopyMode::None;
+        self.pending_extended_copy_sync = false;
+        self.ignore_till_sync = false;
+        self.has_in_flight_extended = false;
+        self.in_flight_large_frame = None;
         Ok(())
     }
 
@@ -1089,14 +1208,18 @@ impl Server {
 
                     let server = Server {
                         address: address.to_owned(),
-                        stream: BufStream::new(stream),
+                        stream: ServerStream::new(stream),
                         buffer: BytesMut::with_capacity(BUFFER_FLUSH_THRESHOLD),
                         read_buf: BytesMut::with_capacity(BUFFER_FLUSH_THRESHOLD),
                         server_parameters,
                         process_id,
                         secret_key,
                         in_transaction: false,
-                        in_copy_mode: false,
+                        copy_mode: CopyMode::None,
+                        pending_extended_copy_sync: false,
+                        ignore_till_sync: false,
+                        has_in_flight_extended: false,
+                        in_flight_large_frame: None,
                         data_available: false,
                         bad: false,
                         async_mode: false,

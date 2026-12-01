@@ -6,7 +6,9 @@
 //! - Handling large messages and COPY protocol
 //! - Managing server state based on protocol messages
 
+use std::future::poll_fn;
 use std::mem;
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use bytes::{Buf, BufMut, BytesMut};
@@ -33,7 +35,43 @@ use crate::messages::{
 };
 
 use super::parameters::ServerParameters;
-use super::server_backend::Server;
+use super::server_backend::{CopyMode, InFlightLargeFrame, Server};
+use super::stream::ProbeOutcome;
+
+/// Maximum bounded chunk size used when streaming an in-flight large message
+/// (`> max_message_size`) inside `recv_available()`.
+const LARGE_PIPELINE_CHUNK_BYTES: usize = 64 * 1024;
+
+#[inline]
+fn streaming_kind(code_u8: u8) -> &'static str {
+    match code_u8 as char {
+        'D' => "data_row",
+        'd' => "copy_data",
+        'V' => "function_call_response",
+        _ => "data_row",
+    }
+}
+
+/// Outcome of a non-blocking drain of currently available backend messages.
+pub(crate) enum ServerAvailable {
+    /// Socket readiness was spurious (no bytes currently available).
+    WouldBlock,
+    /// Backend closed the connection (EOF) at a clean message boundary.
+    Closed,
+    /// Backend closed the connection mid-frame after a prior `LargeChunk` had already
+    /// written the 5-byte frame header (and partial payload) to the client stream.
+    /// Caller MUST close the client stream without writing any PostgreSQL frame.
+    MidFrameClosed,
+    /// One or more complete PostgreSQL backend messages were received.
+    Messages(BytesMut),
+    /// Bounded chunk of an in-flight large `'D'`/`'d'`/`'V'` streaming frame.
+    /// `start_code` is `Some(code)` on the first chunk (carrying the 5-byte header)
+    /// so `Client` can emit any preceding `ParseSkipped` before flushing to wire.
+    LargeChunk {
+        start_code: Option<char>,
+        bytes: BytesMut,
+    },
+}
 
 // PostgreSQL CommandComplete message payloads for tracking session state changes.
 //
@@ -350,8 +388,13 @@ fn handle_ready_for_query(server: &mut Server, message: &mut BytesMut) -> Result
         }
     };
 
-    // No more data available from the server after ReadyForQuery
+    // No more data available from the server after ReadyForQuery; Sync point clears
+    // pipeline abort/in-flight/copy-sync tracking.
     server.data_available = false;
+    server.ignore_till_sync = false;
+    server.has_in_flight_extended = false;
+    server.in_flight_large_frame = None;
+    server.pending_extended_copy_sync = false;
     Ok(())
 }
 
@@ -363,7 +406,7 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
             "[{}@{}] server error pid={}: severity={}, code={}, message=\"{}\", in_transaction={}, in_copy={}",
             server.address.username, server.address.pool_name, server.get_process_id(),
             msg.severity, msg.code, sanitize_for_log(&msg.message),
-            server.in_transaction, server.in_copy_mode,
+            server.in_transaction, server.in_copy_mode(),
         );
         if let Some(ref hint) = msg.hint {
             details.push_str(&format!(", hint=\"{}\"", sanitize_for_log(hint)));
@@ -393,9 +436,11 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
         ));
     }
 
-    // Exit COPY mode on error
-    if server.in_copy_mode {
-        server.in_copy_mode = false;
+    // Exit COPY mode on error; remember if extended COPY IN was active so
+    // `ignore_till_sync` and `pending_extended_copy_sync` stay armed until Sync.
+    let was_extended_copy = server.in_extended_copy_mode();
+    if server.in_copy_mode() {
+        server.copy_mode = CopyMode::None;
     }
 
     // Reset prepared statements cache on error
@@ -415,8 +460,17 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
         server.has_pending_cache_entries = false;
     }
 
-    // Handle async mode errors
-    if server.is_async() {
+    // Handle async/pipeline mode errors: PostgreSQL sets `ignore_till_sync = true`
+    // (postgres.c:4578) and discards all subsequent extended messages until Sync.
+    if server.is_async()
+        || server.has_in_flight_extended
+        || server.pending_extended_copy_sync
+        || was_extended_copy
+    {
+        if was_extended_copy {
+            server.pending_extended_copy_sync = true;
+        }
+        server.ignore_till_sync = true;
         server.data_available = false;
         server.cleanup_state.needs_cleanup();
         if !server.session_mode {
@@ -505,8 +559,8 @@ fn drop_prepared_statement_cache_on_reset(server: &mut Server, reason: &'static 
 /// the client has already cleaned up.
 fn handle_command_complete(server: &mut Server, message: &BytesMut) {
     // Exit COPY mode if we were in it
-    if server.in_copy_mode {
-        server.in_copy_mode = false;
+    if server.in_copy_mode() {
+        server.copy_mode = CopyMode::None;
     }
 
     match classify_command_complete(&message[..]) {
@@ -571,6 +625,51 @@ pub(crate) async fn recv<C>(
 where
     C: tokio::io::AsyncWrite + std::marker::Unpin,
 {
+    // Finish streaming any partially-forwarded large `'D'`/`'d'`/`'V'` frame started
+    // during an auto-flushed pipeline in `recv_available()` before reading subsequent frames.
+    if let Some(state) = server.in_flight_large_frame {
+        let kind = streaming_kind(state.code_u8);
+        let prev_bad = server.bad;
+        server.bad = true;
+        let mut payload_copied: usize = 0;
+        let res = if state.code_u8 == b'd' {
+            proxy_copy_data(
+                &mut server.stream,
+                &mut client_stream,
+                state.remaining_payload,
+                &mut payload_copied,
+            )
+            .await
+        } else {
+            proxy_copy_data_with_timeout(
+                get_config().general.proxy_copy_data_timeout.as_std(),
+                &mut server.stream,
+                &mut client_stream,
+                state.remaining_payload,
+                &mut payload_copied,
+            )
+            .await
+        };
+        record_streaming(
+            server,
+            kind,
+            res.is_ok(),
+            state.forwarded_bytes + payload_copied as u64,
+        );
+        if let Err(err) = res {
+            server.mark_bad(err.to_string().as_str());
+            return Err(err);
+        }
+        server.in_flight_large_frame = None;
+        server.bad = prev_bad;
+        server.stats.data_received(payload_copied);
+        server.last_activity = SystemTime::now();
+        if state.code_u8 != b'd' {
+            server.data_available = true;
+        }
+        server.stats.wait_idle();
+    }
+
     // Handle deferred large message from previous recv() call.
     // When recv() encounters a large backend message but the buffer already has
     // accumulated messages, it returns the buffer first (for response ordering)
@@ -718,175 +817,463 @@ where
         let code = message.get_u8() as char;
         let _len = message.get_i32();
 
-        match code {
-            // ReadyForQuery - server is ready for a new query
-            'Z' => {
-                handle_ready_for_query(server, &mut message)?;
-                break;
-            }
-
-            // ErrorResponse - server encountered an error
-            'E' => {
-                handle_error_response(server, &mut message);
-                // In async mode, error aborts remaining operations in pipeline
-                if server.is_async() {
-                    server.reset_expected_responses();
-                }
-            }
-
-            // CommandComplete - command executed successfully
-            'C' => {
-                handle_command_complete(server, &message);
-                // In async mode, this ends an Execute operation
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // ParameterStatus - server parameter changed
-            'S' => {
-                handle_parameter_status(server, &mut message, &mut client_server_parameters);
-            }
-
-            // DataRow
-            'D' => {
-                // More data is available after this message, this is not the end of the reply.
-                server.data_available = true;
-
-                // Don't flush yet, the more we buffer, the faster this goes...up to a limit.
-                if server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
-                    break;
-                }
-            }
-
-            // CopyInResponse: copy is starting from client to server.
-            'G' => {
-                server.in_copy_mode = true;
-                break;
-            }
-
-            // CopyOutResponse: copy is starting from the server to the client.
-            'H' => {
-                server.in_copy_mode = true;
-                server.data_available = true;
-                break;
-            }
-
-            // CopyData
-            'd' => {
-                // Don't flush yet, buffer until we reach limit
-                if server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
-                    break;
-                }
-            }
-
-            // CopyDone
-            // Buffer until ReadyForQuery shows up, so don't exit the loop yet.
-            'c' => (),
-
-            // ParseComplete
-            // Response to Parse message in extended query protocol.
-            // Confirms the head of `registering_prepared_statement` was
-            // accepted by PostgreSQL: drop it from the pending list so a
-            // later ErrorResponse only rolls back the still-unconfirmed
-            // names. Without this pop, an error on Parse #N rolled back
-            // every Parse in the batch — even the ones PG had already
-            // ParseComplete'd — which Java pgjdbc surfaced as
-            // "Connection reset by peer" on its eighth pipelined batch.
-            '1' => {
-                let _ = server.registering_prepared_statement.pop_front();
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // BindComplete
-            // Response to Bind message in extended query protocol
-            '2' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // CloseComplete
-            // Response to Close message in extended query protocol
-            '3' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // ParameterDescription
-            // Response to Describe message for a statement
-            't' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // PortalSuspended
-            // Indicates that Execute completed but portal still has rows
-            's' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // NoData
-            // Response to Describe when statement/portal produces no rows
-            // https://www.postgresql.org/docs/current/protocol-flow.html
-            'n' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // FunctionCallResponse
-            // Response to FunctionCall (F). The message body is opaque binary
-            // function output and transaction state is reported by the later
-            // ReadyForQuery message.
-            'V' => {}
-
-            // RowDescription
-            // Response to Describe for a portal (or statement if it returns rows)
-            'T' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // EmptyQueryResponse
-            // Response to Execute with an empty query string
-            'I' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // Anything else, e.g. notices, etc.
-            // Keep buffering until ReadyForQuery shows up.
-            _ => (),
-        };
+        if apply_backend_message(server, code, &mut message, &mut client_server_parameters)? {
+            break;
+        }
     }
 
+    Ok(take_server_buffer(server))
+}
+
+/// Apply state transitions for a single decoded backend message.
+/// Returns `Ok(true)` when the caller's recv loop should stop and flush the accumulated buffer.
+fn apply_backend_message(
+    server: &mut Server,
+    code: char,
+    message: &mut BytesMut,
+    client_server_parameters: &mut Option<&mut ServerParameters>,
+) -> Result<bool, Error> {
+    match code {
+        // ReadyForQuery - server is ready for a new query
+        'Z' => {
+            handle_ready_for_query(server, message)?;
+            return Ok(true);
+        }
+
+        // ErrorResponse - server encountered an error
+        'E' => {
+            handle_error_response(server, message);
+            // In async mode, error aborts remaining operations in pipeline
+            if server.is_async() {
+                server.reset_expected_responses();
+            }
+        }
+
+        // CommandComplete - command executed successfully
+        'C' => {
+            handle_command_complete(server, message);
+            // In async mode, this ends an Execute operation
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // ParameterStatus - server parameter changed
+        'S' => {
+            handle_parameter_status(server, message, client_server_parameters);
+        }
+
+        // DataRow
+        'D' => {
+            // More data is available after this message, this is not the end of the reply.
+            server.data_available = true;
+
+            // Don't flush yet, the more we buffer, the faster this goes...up to a limit.
+            if server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
+                return Ok(true);
+            }
+        }
+
+        // CopyInResponse: copy is starting from client to server.
+        'G' => {
+            server.copy_mode = CopyMode::Simple;
+            server.data_available = false;
+            if server.is_async() {
+                server.reset_expected_responses();
+            }
+            return Ok(true);
+        }
+
+        // CopyOutResponse: copy is starting from the server to the client.
+        'H' => {
+            server.copy_mode = CopyMode::CopyOut;
+            server.data_available = true;
+            return Ok(true);
+        }
+
+        // CopyData
+        'd' => {
+            // Don't flush yet, buffer until we reach limit
+            if server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
+                return Ok(true);
+            }
+        }
+
+        // CopyDone
+        // Buffer until ReadyForQuery shows up, so don't exit the loop yet.
+        'c' => (),
+
+        // ParseComplete
+        // Response to Parse message in extended query protocol.
+        // Confirms the head of `registering_prepared_statement` was
+        // accepted by PostgreSQL: drop it from the pending list so a
+        // later ErrorResponse only rolls back the still-unconfirmed
+        // names. Without this pop, an error on Parse #N rolled back
+        // every Parse in the batch — even the ones PG had already
+        // ParseComplete'd — which Java pgjdbc surfaced as
+        // "Connection reset by peer" on its eighth pipelined batch.
+        '1' => {
+            let _ = server.registering_prepared_statement.pop_front();
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // BindComplete
+        // Response to Bind message in extended query protocol
+        '2' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // CloseComplete
+        // Response to Close message in extended query protocol
+        '3' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // ParameterDescription
+        // Response to Describe message for a statement
+        't' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // PortalSuspended
+        // Indicates that Execute completed but portal still has rows
+        's' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // NoData
+        // Response to Describe when statement/portal produces no rows
+        // https://www.postgresql.org/docs/current/protocol-flow.html
+        'n' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // FunctionCallResponse
+        // Response to FunctionCall (F). The message body is opaque binary
+        // function output and transaction state is reported by the later
+        // ReadyForQuery message.
+        'V' => {}
+
+        // RowDescription
+        // Response to Describe for a portal (or statement if it returns rows)
+        'T' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // EmptyQueryResponse
+        // Response to Execute with an empty query string
+        'I' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // Anything else, e.g. notices, etc.
+        // Keep buffering until ReadyForQuery shows up.
+        _ => (),
+    }
+
+    Ok(false)
+}
+
+fn take_server_buffer(server: &mut Server) -> BytesMut {
     let bytes = server.buffer.clone();
-
-    // Keep track of how much data we got from the server for stats.
     server.stats.data_received(bytes.len());
-
-    // Clear the buffer for next query.
     if server.buffer.len() > BUFFER_FLUSH_THRESHOLD {
         server.buffer = BytesMut::with_capacity(BUFFER_FLUSH_THRESHOLD);
     } else {
-        // Clear the buffer for next query.
         server.buffer.clear();
     }
-
-    // Successfully received data from server
     server.last_activity = SystemTime::now();
+    bytes
+}
 
-    // Pass the data back to the client.
-    Ok(bytes)
+/// Non-blockingly check whether `server.stream` already holds at least one
+/// complete backend frame, a chunk of an active large streaming frame, or a
+/// terminal protocol error / EOF.
+pub(crate) async fn has_complete_buffered_frame(server: &mut Server) -> bool {
+    if server.pending_large_message.is_some() {
+        return false;
+    }
+    if server.in_flight_large_frame.is_some() {
+        return poll_fn(|cx| match server.stream.poll_has_any_bytes(cx) {
+            Poll::Pending => Poll::Ready(false),
+            Poll::Ready(ready) => Poll::Ready(ready),
+        })
+        .await;
+    }
+    let max_msg_size = server.max_message_size;
+    poll_fn(
+        |cx| match server.stream.poll_probe_frame(cx, max_msg_size) {
+            Poll::Pending | Poll::Ready(Ok(ProbeOutcome::PartialWouldBlock)) => Poll::Ready(false),
+            Poll::Ready(Ok(
+                ProbeOutcome::Ready
+                | ProbeOutcome::LargeStreaming
+                | ProbeOutcome::InvalidLength(_)
+                | ProbeOutcome::Closed,
+            )) => Poll::Ready(true),
+            Poll::Ready(Err(_)) => Poll::Ready(true),
+        },
+    )
+    .await
+}
+
+/// Non-blockingly check whether the backend has sent complete messages (or bounded
+/// chunks of a large `'D'`/`'d'`/`'V'` streaming message) and drain them without
+/// ever blocking on a mid-frame 8 KiB `PqSendBuffer` flush (`pqcomm.c:1285-1315`)
+/// or disabling future `server_readable()` wakeups.
+pub(crate) async fn recv_available<C>(
+    server: &mut Server,
+    _client_stream: C,
+    mut client_server_parameters: Option<&mut ServerParameters>,
+) -> Result<ServerAvailable, Error>
+where
+    C: tokio::io::AsyncWrite + std::marker::Unpin,
+{
+    // If a deferred large message from an earlier recv() is pending, do not
+    // mis-parse its payload bytes as a header here.
+    if server.pending_large_message.is_some() {
+        return Ok(ServerAvailable::WouldBlock);
+    }
+
+    if let Some(mut state) = server.in_flight_large_frame {
+        let want = state.remaining_payload.min(LARGE_PIPELINE_CHUNK_BYTES);
+        let mut chunk = BytesMut::with_capacity(want.min(16 * 1024));
+        let poll_res = poll_fn(|cx| {
+            match server
+                .stream
+                .poll_read_available_up_to(cx, want, &mut chunk)
+            {
+                Poll::Pending => Poll::Ready(Ok(None)),
+                Poll::Ready(Ok(n)) => Poll::Ready(Ok(Some(n))),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            }
+        })
+        .await;
+
+        return match poll_res {
+            Ok(None) => Ok(ServerAvailable::WouldBlock),
+            Ok(Some(0)) => {
+                record_streaming(
+                    server,
+                    streaming_kind(state.code_u8),
+                    false,
+                    state.forwarded_bytes,
+                );
+                server.in_flight_large_frame = None;
+                server.mark_bad("unexpected EOF mid-large-frame while pipelining");
+                Ok(ServerAvailable::MidFrameClosed)
+            }
+            Ok(Some(n)) => {
+                state.remaining_payload -= n;
+                state.forwarded_bytes += n as u64;
+                server.stats.data_received(n);
+                server.last_activity = SystemTime::now();
+                if state.remaining_payload == 0 {
+                    record_streaming(
+                        server,
+                        streaming_kind(state.code_u8),
+                        true,
+                        state.forwarded_bytes,
+                    );
+                    server.in_flight_large_frame = None;
+                } else {
+                    server.in_flight_large_frame = Some(state);
+                }
+                Ok(ServerAvailable::LargeChunk {
+                    start_code: None,
+                    bytes: chunk,
+                })
+            }
+            Err(err) => {
+                record_streaming(
+                    server,
+                    streaming_kind(state.code_u8),
+                    false,
+                    state.forwarded_bytes,
+                );
+                server.in_flight_large_frame = None;
+                server.mark_bad(&format!("server read error mid-large-frame: {err}"));
+                Err(Error::ProtocolSyncError(format!(
+                    "Error streaming large server frame: {err:?}"
+                )))
+            }
+        };
+    }
+
+    let max_msg_size = server.max_message_size;
+    let mut drained_any = false;
+
+    loop {
+        let probe = poll_fn(
+            |cx| match server.stream.poll_probe_frame(cx, max_msg_size) {
+                Poll::Pending => Poll::Ready(Ok(None)),
+                Poll::Ready(Ok(outcome)) => Poll::Ready(Ok(Some(outcome))),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            },
+        )
+        .await;
+
+        match probe {
+            Ok(None) | Ok(Some(ProbeOutcome::PartialWouldBlock)) => break,
+            Ok(Some(ProbeOutcome::LargeStreaming)) => {
+                if drained_any {
+                    // Flush preceding buffered messages first so Client runs
+                    // `process_batch_responses()` in strict protocol order; the next
+                    // iteration will enter here with `drained_any == false`.
+                    break;
+                }
+                let (code_u8, message_len) = read_message_header(&mut server.stream).await?;
+                let payload_total = (message_len as usize) - mem::size_of::<i32>();
+                let want = payload_total.min(LARGE_PIPELINE_CHUNK_BYTES);
+                let mut chunk = BytesMut::with_capacity(5 + want.min(16 * 1024));
+                chunk.put_u8(code_u8);
+                chunk.put_i32(message_len);
+
+                let mut payload = BytesMut::with_capacity(want.min(16 * 1024));
+                let body_poll = poll_fn(|cx| {
+                    match server
+                        .stream
+                        .poll_read_available_up_to(cx, want, &mut payload)
+                    {
+                        Poll::Pending => Poll::Ready(Ok(None)),
+                        Poll::Ready(Ok(n)) => Poll::Ready(Ok(Some(n))),
+                        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                    }
+                })
+                .await;
+
+                match body_poll {
+                    Ok(None) => {
+                        let state = InFlightLargeFrame {
+                            code_u8,
+                            remaining_payload: payload_total,
+                            forwarded_bytes: 5,
+                        };
+                        if payload_total == 0 {
+                            record_streaming(server, streaming_kind(code_u8), true, 5);
+                        } else {
+                            server.in_flight_large_frame = Some(state);
+                        }
+                    }
+                    Ok(Some(0)) if payload_total > 0 => {
+                        record_streaming(server, streaming_kind(code_u8), false, 0);
+                        server.mark_bad("unexpected EOF after large frame header while pipelining");
+                        return Ok(ServerAvailable::Closed);
+                    }
+                    Ok(Some(n)) => {
+                        chunk.extend_from_slice(&payload);
+                        let rem = payload_total - n;
+                        let forwarded = 5 + n as u64;
+                        if rem == 0 {
+                            record_streaming(server, streaming_kind(code_u8), true, forwarded);
+                        } else {
+                            server.in_flight_large_frame = Some(InFlightLargeFrame {
+                                code_u8,
+                                remaining_payload: rem,
+                                forwarded_bytes: forwarded,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        record_streaming(server, streaming_kind(code_u8), false, 0);
+                        server.mark_bad(&format!(
+                            "server read error starting large frame while pipelining: {err}"
+                        ));
+                        return Err(Error::SocketError(format!(
+                            "Error starting large server frame: {err:?}"
+                        )));
+                    }
+                }
+
+                server.stats.data_received(chunk.len());
+                server.last_activity = SystemTime::now();
+                return Ok(ServerAvailable::LargeChunk {
+                    start_code: Some(code_u8 as char),
+                    bytes: chunk,
+                });
+            }
+            Ok(Some(ProbeOutcome::Closed)) => {
+                if drained_any {
+                    break;
+                }
+                return Ok(ServerAvailable::Closed);
+            }
+            Ok(Some(ProbeOutcome::InvalidLength(bad_len))) => {
+                if bad_len > MAX_MESSAGE_SIZE {
+                    server.mark_bad(
+                        format!(
+                            "Message size limit exceeded: {bad_len} bytes (max: {MAX_MESSAGE_SIZE} bytes)"
+                        )
+                        .as_str(),
+                    );
+                    return Err(MaxMessageSize);
+                }
+                server.mark_bad(&format!("Invalid backend message length: {bad_len}"));
+                return Err(Error::ProtocolSyncError(format!(
+                    "Message length is too small: {bad_len}"
+                )));
+            }
+            Ok(Some(ProbeOutcome::Ready)) => {}
+            Err(err) => {
+                server.mark_bad(&format!("server read error while pipelining: {err}"));
+                return Err(Error::SocketError(format!(
+                    "Error probing server stream: {err:?}"
+                )));
+            }
+        }
+
+        server.stats.wait_reading();
+        let (code_u8, message_len) = read_message_header(&mut server.stream).await?;
+        let mut message = match read_message_body_reuse(
+            &mut server.stream,
+            &mut server.read_buf,
+            code_u8,
+            message_len,
+        )
+        .await
+        {
+            Ok(message) => {
+                server.stats.wait_idle();
+                message
+            }
+            Err(err) => {
+                server.mark_bad(&format!("Failed to read message data: {err}"));
+                return Err(err);
+            }
+        };
+
+        drained_any = true;
+        server.buffer.put(&message[..]);
+        let code = message.get_u8() as char;
+        let _len = message.get_i32();
+
+        let should_stop =
+            apply_backend_message(server, code, &mut message, &mut client_server_parameters)?;
+        if should_stop || code == 'E' || server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
+            break;
+        }
+    }
+
+    if !drained_any {
+        return Ok(ServerAvailable::WouldBlock);
+    }
+
+    Ok(ServerAvailable::Messages(take_server_buffer(server)))
 }
 
 #[cfg(test)]
