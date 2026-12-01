@@ -32,6 +32,9 @@ pub(crate) enum ClientConnectionType {
     CancelQuery,
 }
 
+/// Maximum permitted StartupMessage packet length in bytes (including the 4-byte length field).
+const MAX_STARTUP_PACKET_LEN: i32 = 8 * 1024;
+
 /// Handle the first message the client sends.
 pub(crate) async fn get_startup<S>(
     stream: &mut S,
@@ -39,15 +42,31 @@ pub(crate) async fn get_startup<S>(
 where
     S: tokio::io::AsyncRead + std::marker::Unpin + tokio::io::AsyncWrite,
 {
-    // Get startup message length.
-    let len = match stream.read_i32().await {
-        Ok(len) => len,
-        Err(_) => return Err(Error::ClientBadStartup),
-    };
+    // Read the 4-byte startup length prefix while distinguishing a clean 0-byte EOF
+    // (e.g., load-balancer TCP health probe) from a truncated 1..3-byte header.
+    let mut len_buf = [0u8; 4];
+    let mut read_so_far = 0usize;
+    while read_so_far < len_buf.len() {
+        match stream.read(&mut len_buf[read_so_far..]).await {
+            Ok(0) => {
+                if read_so_far == 0 {
+                    log::debug!("Client closed connection cleanly before sending StartupMessage");
+                    return Err(Error::ClientBadStartup);
+                }
+                return Err(Error::ProtocolSyncError(format!(
+                    "Truncated client startup header: received {read_so_far} of 4 bytes before EOF"
+                )));
+            }
+            Ok(n) => read_so_far += n,
+            Err(_) => return Err(Error::ClientBadStartup),
+        }
+    }
+    let len = i32::from_be_bytes(len_buf);
 
-    // Validate message length: minimum is 8 bytes (4 for length field + 4 for protocol code).
-    // Also reject negative or excessively large lengths to prevent overflow/DoS.
-    if !(8..=8 * 1024).contains(&len) {
+    // Validate message length strictly BEFORE allocating the packet buffer:
+    // minimum is 8 bytes (4 for length field + 4 for protocol code),
+    // maximum is MAX_STARTUP_PACKET_LEN (8 KiB) to prevent OOM DoS.
+    if !(8..=MAX_STARTUP_PACKET_LEN).contains(&len) {
         return Err(Error::ClientBadStartup);
     }
 
@@ -506,5 +525,41 @@ where
             #[cfg(all(unix, feature = "tls-migration"))]
             ssl_ptr: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn get_startup_clean_eof_vs_truncated_header() {
+        // Clean 0-byte EOF (e.g., load balancer TCP health probe) -> ClientBadStartup
+        let (writer, mut reader) = tokio::io::duplex(64);
+        drop(writer);
+        let err = get_startup(&mut reader).await.err().unwrap();
+        assert!(matches!(err, Error::ClientBadStartup));
+
+        // Truncated 2-byte header before EOF -> ProtocolSyncError
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0u8, 0u8]).await.unwrap();
+        drop(writer);
+        let err = get_startup(&mut reader).await.err().unwrap();
+        assert!(matches!(err, Error::ProtocolSyncError(_)));
+    }
+
+    #[tokio::test]
+    async fn get_startup_rejects_oversized_and_undersized_length_before_alloc() {
+        for bad_len in [-1_i32, 0_i32, 7_i32, MAX_STARTUP_PACKET_LEN + 1, i32::MAX] {
+            let (mut writer, mut reader) = tokio::io::duplex(64);
+            writer.write_all(&bad_len.to_be_bytes()).await.unwrap();
+            drop(writer);
+            let err = get_startup(&mut reader).await.err().unwrap();
+            assert!(
+                matches!(err, Error::ClientBadStartup),
+                "expected ClientBadStartup for len={bad_len}, got {err:?}"
+            );
+        }
     }
 }
