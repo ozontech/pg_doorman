@@ -35,8 +35,22 @@ use crate::messages::{
 };
 
 use super::parameters::ServerParameters;
-use super::server_backend::{CopyMode, Server};
+use super::server_backend::{CopyMode, InFlightLargeFrame, Server};
 use super::stream::ProbeOutcome;
+
+/// Maximum bounded chunk size used when streaming an in-flight large message
+/// (`> max_message_size`) inside `recv_available()`.
+const LARGE_PIPELINE_CHUNK_BYTES: usize = 64 * 1024;
+
+#[inline]
+fn streaming_kind(code_u8: u8) -> &'static str {
+    match code_u8 as char {
+        'D' => "data_row",
+        'd' => "copy_data",
+        'V' => "function_call_response",
+        _ => "data_row",
+    }
+}
 
 /// Outcome of a non-blocking drain of currently available backend messages.
 pub(crate) enum ServerAvailable {
@@ -46,6 +60,13 @@ pub(crate) enum ServerAvailable {
     Closed,
     /// One or more complete PostgreSQL backend messages were received.
     Messages(BytesMut),
+    /// Bounded chunk of an in-flight large `'D'`/`'d'`/`'V'` streaming frame.
+    /// `start_code` is `Some(code)` on the first chunk (carrying the 5-byte header)
+    /// so `Client` can emit any preceding `ParseSkipped` before flushing to wire.
+    LargeChunk {
+        start_code: Option<char>,
+        bytes: BytesMut,
+    },
 }
 
 // PostgreSQL CommandComplete message payloads for tracking session state changes.
@@ -368,7 +389,7 @@ fn handle_ready_for_query(server: &mut Server, message: &mut BytesMut) -> Result
     server.data_available = false;
     server.ignore_till_sync = false;
     server.has_in_flight_extended = false;
-    server.has_deferred_large_frame = false;
+    server.in_flight_large_frame = None;
     server.pending_extended_copy_sync = false;
     Ok(())
 }
@@ -591,6 +612,51 @@ pub(crate) async fn recv<C>(
 where
     C: tokio::io::AsyncWrite + std::marker::Unpin,
 {
+    // Finish streaming any partially-forwarded large `'D'`/`'d'`/`'V'` frame started
+    // during an auto-flushed pipeline in `recv_available()` before reading subsequent frames.
+    if let Some(state) = server.in_flight_large_frame {
+        let kind = streaming_kind(state.code_u8);
+        let prev_bad = server.bad;
+        server.bad = true;
+        let mut payload_copied: usize = 0;
+        let res = if state.code_u8 == b'd' {
+            proxy_copy_data(
+                &mut server.stream,
+                &mut client_stream,
+                state.remaining_payload,
+                &mut payload_copied,
+            )
+            .await
+        } else {
+            proxy_copy_data_with_timeout(
+                get_config().general.proxy_copy_data_timeout.as_std(),
+                &mut server.stream,
+                &mut client_stream,
+                state.remaining_payload,
+                &mut payload_copied,
+            )
+            .await
+        };
+        record_streaming(
+            server,
+            kind,
+            res.is_ok(),
+            state.forwarded_bytes + payload_copied as u64,
+        );
+        if let Err(err) = res {
+            server.mark_bad(err.to_string().as_str());
+            return Err(err);
+        }
+        server.in_flight_large_frame = None;
+        server.bad = prev_bad;
+        server.stats.data_received(payload_copied);
+        server.last_activity = SystemTime::now();
+        if state.code_u8 != b'd' {
+            server.data_available = true;
+        }
+        server.stats.wait_idle();
+    }
+
     // Handle deferred large message from previous recv() call.
     // When recv() encounters a large backend message but the buffer already has
     // accumulated messages, it returns the buffer first (for response ordering)
@@ -923,45 +989,40 @@ fn take_server_buffer(server: &mut Server) -> BytesMut {
     bytes
 }
 
-#[inline]
-fn pipeline_prefetch_cap(max_message_size: i32) -> usize {
-    if max_message_size <= 0 {
-        MAX_MESSAGE_SIZE as usize
-    } else {
-        (max_message_size as usize).max(64 * 1024)
-    }
-}
-
 /// Non-blockingly check whether `server.stream` already holds at least one
-/// complete backend frame (or a terminal protocol error / EOF).
-///
-/// If a partial frame (`< 1 + len`) is buffered (for example after PostgreSQL's
-/// 8 KiB `PqSendBuffer` mid-frame flush), `poll_probe_frame` drains `BufStream`
-/// into `ServerStream::prefetch` and polls `StreamInner` until `Poll::Pending`,
-/// clearing socket readiness without disabling future `server_readable()` wakeups.
+/// complete backend frame, a chunk of an active large streaming frame, or a
+/// terminal protocol error / EOF.
 pub(crate) async fn has_complete_buffered_frame(server: &mut Server) -> bool {
     if server.pending_large_message.is_some() {
         return false;
     }
-    let cap = pipeline_prefetch_cap(server.max_message_size);
-    poll_fn(|cx| match server.stream.poll_probe_frame(cx, cap) {
-        Poll::Pending | Poll::Ready(Ok(ProbeOutcome::PartialWouldBlock)) => Poll::Ready(false),
-        Poll::Ready(Ok(ProbeOutcome::LargeStreaming)) => {
-            server.has_deferred_large_frame = true;
-            Poll::Ready(false)
-        }
-        Poll::Ready(Ok(
-            ProbeOutcome::Ready | ProbeOutcome::InvalidLength(_) | ProbeOutcome::Closed,
-        )) => Poll::Ready(true),
-        Poll::Ready(Err(_)) => Poll::Ready(true),
-    })
+    if server.in_flight_large_frame.is_some() {
+        return poll_fn(|cx| match server.stream.poll_has_any_bytes(cx) {
+            Poll::Pending => Poll::Ready(false),
+            Poll::Ready(ready) => Poll::Ready(ready),
+        })
+        .await;
+    }
+    let max_msg_size = server.max_message_size;
+    poll_fn(
+        |cx| match server.stream.poll_probe_frame(cx, max_msg_size) {
+            Poll::Pending | Poll::Ready(Ok(ProbeOutcome::PartialWouldBlock)) => Poll::Ready(false),
+            Poll::Ready(Ok(
+                ProbeOutcome::Ready
+                | ProbeOutcome::LargeStreaming
+                | ProbeOutcome::InvalidLength(_)
+                | ProbeOutcome::Closed,
+            )) => Poll::Ready(true),
+            Poll::Ready(Err(_)) => Poll::Ready(true),
+        },
+    )
     .await
 }
 
-/// Non-blockingly check whether the backend has sent complete messages (for example
-/// an early `ErrorResponse` flushed via `elog.c:pq_flush()` during pipelining) and
-/// drain all complete frames currently buffered without blocking on a mid-frame
-/// 8 KiB `PqSendBuffer` flush (`pqcomm.c:1285-1315`).
+/// Non-blockingly check whether the backend has sent complete messages (or bounded
+/// chunks of a large `'D'`/`'d'`/`'V'` streaming message) and drain them without
+/// ever blocking on a mid-frame 8 KiB `PqSendBuffer` flush (`pqcomm.c:1285-1315`)
+/// or disabling future `server_readable()` wakeups.
 pub(crate) async fn recv_available<C>(
     server: &mut Server,
     _client_stream: C,
@@ -976,22 +1037,162 @@ where
         return Ok(ServerAvailable::WouldBlock);
     }
 
-    let cap = pipeline_prefetch_cap(server.max_message_size);
+    if let Some(mut state) = server.in_flight_large_frame {
+        let want = state.remaining_payload.min(LARGE_PIPELINE_CHUNK_BYTES);
+        let mut chunk = BytesMut::with_capacity(want.min(16 * 1024));
+        let poll_res = poll_fn(|cx| {
+            match server
+                .stream
+                .poll_read_available_up_to(cx, want, &mut chunk)
+            {
+                Poll::Pending => Poll::Ready(Ok(None)),
+                Poll::Ready(Ok(n)) => Poll::Ready(Ok(Some(n))),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            }
+        })
+        .await;
+
+        return match poll_res {
+            Ok(None) => Ok(ServerAvailable::WouldBlock),
+            Ok(Some(0)) => {
+                record_streaming(
+                    server,
+                    streaming_kind(state.code_u8),
+                    false,
+                    state.forwarded_bytes,
+                );
+                server.in_flight_large_frame = None;
+                server.mark_bad("unexpected EOF mid-large-frame while pipelining");
+                Ok(ServerAvailable::Closed)
+            }
+            Ok(Some(n)) => {
+                state.remaining_payload -= n;
+                state.forwarded_bytes += n as u64;
+                server.stats.data_received(n);
+                server.last_activity = SystemTime::now();
+                if state.remaining_payload == 0 {
+                    record_streaming(
+                        server,
+                        streaming_kind(state.code_u8),
+                        true,
+                        state.forwarded_bytes,
+                    );
+                    server.in_flight_large_frame = None;
+                } else {
+                    server.in_flight_large_frame = Some(state);
+                }
+                Ok(ServerAvailable::LargeChunk {
+                    start_code: None,
+                    bytes: chunk,
+                })
+            }
+            Err(err) => {
+                record_streaming(
+                    server,
+                    streaming_kind(state.code_u8),
+                    false,
+                    state.forwarded_bytes,
+                );
+                server.in_flight_large_frame = None;
+                server.mark_bad(&format!("server read error mid-large-frame: {err}"));
+                Err(Error::SocketError(format!(
+                    "Error streaming large server frame: {err:?}"
+                )))
+            }
+        };
+    }
+
+    let max_msg_size = server.max_message_size;
     let mut drained_any = false;
 
     loop {
-        let probe = poll_fn(|cx| match server.stream.poll_probe_frame(cx, cap) {
-            Poll::Pending => Poll::Ready(Ok(None)),
-            Poll::Ready(Ok(outcome)) => Poll::Ready(Ok(Some(outcome))),
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-        })
+        let probe = poll_fn(
+            |cx| match server.stream.poll_probe_frame(cx, max_msg_size) {
+                Poll::Pending => Poll::Ready(Ok(None)),
+                Poll::Ready(Ok(outcome)) => Poll::Ready(Ok(Some(outcome))),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            },
+        )
         .await;
 
         match probe {
             Ok(None) | Ok(Some(ProbeOutcome::PartialWouldBlock)) => break,
             Ok(Some(ProbeOutcome::LargeStreaming)) => {
-                server.has_deferred_large_frame = true;
-                break;
+                if drained_any {
+                    // Flush preceding buffered messages first so Client runs
+                    // `process_batch_responses()` in strict protocol order; the next
+                    // iteration will enter here with `drained_any == false`.
+                    break;
+                }
+                let (code_u8, message_len) = read_message_header(&mut server.stream).await?;
+                let payload_total = (message_len as usize) - mem::size_of::<i32>();
+                let want = payload_total.min(LARGE_PIPELINE_CHUNK_BYTES);
+                let mut chunk = BytesMut::with_capacity(5 + want.min(16 * 1024));
+                chunk.put_u8(code_u8);
+                chunk.put_i32(message_len);
+
+                let mut payload = BytesMut::with_capacity(want.min(16 * 1024));
+                let body_poll = poll_fn(|cx| {
+                    match server
+                        .stream
+                        .poll_read_available_up_to(cx, want, &mut payload)
+                    {
+                        Poll::Pending => Poll::Ready(Ok(None)),
+                        Poll::Ready(Ok(n)) => Poll::Ready(Ok(Some(n))),
+                        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                    }
+                })
+                .await;
+
+                match body_poll {
+                    Ok(None) => {
+                        let state = InFlightLargeFrame {
+                            code_u8,
+                            remaining_payload: payload_total,
+                            forwarded_bytes: 5,
+                        };
+                        if payload_total == 0 {
+                            record_streaming(server, streaming_kind(code_u8), true, 5);
+                        } else {
+                            server.in_flight_large_frame = Some(state);
+                        }
+                    }
+                    Ok(Some(0)) if payload_total > 0 => {
+                        record_streaming(server, streaming_kind(code_u8), false, 0);
+                        server.mark_bad("unexpected EOF after large frame header while pipelining");
+                        return Ok(ServerAvailable::Closed);
+                    }
+                    Ok(Some(n)) => {
+                        chunk.extend_from_slice(&payload);
+                        let rem = payload_total - n;
+                        let forwarded = 5 + n as u64;
+                        if rem == 0 {
+                            record_streaming(server, streaming_kind(code_u8), true, forwarded);
+                        } else {
+                            server.in_flight_large_frame = Some(InFlightLargeFrame {
+                                code_u8,
+                                remaining_payload: rem,
+                                forwarded_bytes: forwarded,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        record_streaming(server, streaming_kind(code_u8), false, 0);
+                        server.mark_bad(&format!(
+                            "server read error starting large frame while pipelining: {err}"
+                        ));
+                        return Err(Error::SocketError(format!(
+                            "Error starting large server frame: {err:?}"
+                        )));
+                    }
+                }
+
+                server.stats.data_received(chunk.len());
+                server.last_activity = SystemTime::now();
+                return Ok(ServerAvailable::LargeChunk {
+                    start_code: Some(code_u8 as char),
+                    bytes: chunk,
+                });
             }
             Ok(Some(ProbeOutcome::Closed)) => {
                 if drained_any {

@@ -474,6 +474,36 @@ async fn run_mock_pg_backend(mut stream: TcpStream, copy_sink: Arc<Mutex<Vec<Vec
                     let _ = stream.flush().await;
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     return;
+                } else if sql.trim() == "SELECT large_row_then_err" {
+                    // Single 10 KiB DataRow exceeding `message_size_to_be_stream = 4KB`:
+                    // flush 8192 bytes mid-frame, pause so `recv_available()` starts
+                    // `InFlightLargeFrame` and hits `WouldBlock`, then flush the remainder + ErrorResponse.
+                    let big_val = "L".repeat(10_240);
+                    out_buf.put_slice(&be_data_row_one_val(&big_val));
+                    let chunk = out_buf.split_to(8192);
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    out_buf.put_slice(&be_error("22012", "error after large streaming row"));
+                    ignore_till_sync = true;
+                    if stream.write_all(&out_buf).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    out_buf.clear();
+                } else if sql.trim() == "SELECT large_row_then_ok" {
+                    // Single 10 KiB DataRow exceeding `message_size_to_be_stream = 4KB`:
+                    // flush 8192 bytes mid-frame, leaving the remaining tail buffered until Sync!
+                    let big_val = "M".repeat(10_240);
+                    out_buf.put_slice(&be_data_row_one_val(&big_val));
+                    out_buf.put_slice(&be_command_complete("SELECT 1"));
+                    let chunk = out_buf.split_to(8192);
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
                 } else if let Some(val) = sql.trim().strip_prefix("SELECT ") {
                     if val == "aaaa" {
                         out_buf.put_slice(&be_error("42703", "column \"aaaa\" does not exist"));
@@ -644,6 +674,36 @@ async fn run_mock_pg_backend(mut stream: TcpStream, copy_sink: Arc<Mutex<Vec<Vec
                     let _ = stream.flush().await;
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     return;
+                } else if sql.trim() == "SELECT large_row_then_err" {
+                    // Single 10 KiB DataRow exceeding `message_size_to_be_stream = 4KB`:
+                    // flush 8192 bytes mid-frame, pause so `recv_available()` starts
+                    // `InFlightLargeFrame` and hits `WouldBlock`, then flush the remainder + ErrorResponse.
+                    let big_val = "L".repeat(10_240);
+                    out_buf.put_slice(&be_data_row_one_val(&big_val));
+                    let chunk = out_buf.split_to(8192);
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    out_buf.put_slice(&be_error("22012", "error after large streaming row"));
+                    ignore_till_sync = true;
+                    if stream.write_all(&out_buf).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    out_buf.clear();
+                } else if sql.trim() == "SELECT large_row_then_ok" {
+                    // Single 10 KiB DataRow exceeding `message_size_to_be_stream = 4KB`:
+                    // flush 8192 bytes mid-frame, leaving the remaining tail buffered until Sync!
+                    let big_val = "M".repeat(10_240);
+                    out_buf.put_slice(&be_data_row_one_val(&big_val));
+                    out_buf.put_slice(&be_command_complete("SELECT 1"));
+                    let chunk = out_buf.split_to(8192);
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
                 } else if let Some(val) = sql.trim().strip_prefix("SELECT ") {
                     out_buf.put_slice(&be_data_row_one_val(val.trim_end_matches(';')));
                     out_buf.put_slice(&be_command_complete("SELECT 1"));
@@ -697,6 +757,10 @@ struct ProxyHarness {
 
 impl ProxyHarness {
     async fn start() -> Self {
+        Self::start_with_stream_threshold(None).await
+    }
+
+    async fn start_with_stream_threshold(stream_threshold: Option<&str>) -> Self {
         let copy_sink = Arc::new(Mutex::new(Vec::new()));
         let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pg_port = pg_listener.local_addr().unwrap().port();
@@ -715,6 +779,9 @@ impl ProxyHarness {
 
         let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy_listener.local_addr().unwrap();
+        let stream_line = stream_threshold
+            .map(|v| format!("message_size_to_be_stream = \"{v}\"\n"))
+            .unwrap_or_default();
 
         let cfg_toml = format!(
             r#"
@@ -727,7 +794,7 @@ pg_hba.content = "host all all 127.0.0.1/32 trust"
 prepared_statements = true
 prepared_statements_cache_size = 200
 server_prepared_statements_cache_size = 200
-
+{stream_line}
 [pools.p0]
 server_host = "127.0.0.1"
 server_port = {pg_port}
@@ -1574,4 +1641,70 @@ async fn fragmented_oversized_error_response_rejected_without_oom() {
         }
     }
     assert!(saw_disconnect_or_err);
+}
+
+#[tokio::test]
+async fn large_streaming_row_mid_frame_then_error_and_sync_resume() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start_with_stream_threshold(Some("4KB")).await;
+
+    let mut client = harness.connect_client().await;
+
+    // Part 1: 10 KiB DataRow (> 4 KiB streaming threshold) flushes 8 KiB mid-frame,
+    // pauses 40 ms, then flushes the remainder + ErrorResponse without waiting for Sync.
+    let mut req1 = Vec::new();
+    req1.extend_from_slice(&fe_parse("", "SELECT large_row_then_err"));
+    req1.extend_from_slice(&fe_bind("", ""));
+    req1.extend_from_slice(&fe_describe_portal(""));
+    req1.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&req1).await.unwrap();
+    client.flush().await.unwrap();
+
+    for exp in ['1', '2', 'T'] {
+        let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(c as char, exp);
+    }
+    let (cd, bd) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+    assert_eq!(cd as char, 'D');
+    assert_eq!(parse_data_row_single(&bd), "L".repeat(10_240));
+
+    let (ce, be) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+    assert_eq!(ce as char, 'E');
+    assert_eq!(parse_error_sqlstate(&be), "22012");
+
+    client.write_all(&fe_sync()).await.unwrap();
+    client.flush().await.unwrap();
+    let (cz, bz) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+    assert_eq!(cz as char, 'Z');
+    assert_eq!(bz, vec![b'I']);
+
+    // Part 2: 10 KiB DataRow (> 4 KiB) flushes 8 KiB mid-frame and waits for Sync;
+    // when client sends Sync after 40 ms, `recv()` seamlessly finishes the remaining tail!
+    let mut req2 = Vec::new();
+    req2.extend_from_slice(&fe_parse("", "SELECT large_row_then_ok"));
+    req2.extend_from_slice(&fe_bind("", ""));
+    req2.extend_from_slice(&fe_describe_portal(""));
+    req2.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&req2).await.unwrap();
+    client.flush().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    client.write_all(&fe_sync()).await.unwrap();
+    client.flush().await.unwrap();
+
+    for exp in ['1', '2', 'T'] {
+        let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+        assert_eq!(c as char, exp);
+    }
+    let (cd2, bd2) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+    assert_eq!(cd2 as char, 'D');
+    assert_eq!(parse_data_row_single(&bd2), "M".repeat(10_240));
+
+    let (cc, bc) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+    assert_eq!(cc as char, 'C');
+    assert_eq!(bc, b"SELECT 1\0");
+
+    let (cz2, bz2) = read_be_msg_timeout(&mut client, Duration::from_secs(2)).await;
+    assert_eq!(cz2 as char, 'Z');
+    assert_eq!(bz2, vec![b'I']);
 }

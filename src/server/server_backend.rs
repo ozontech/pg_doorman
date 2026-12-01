@@ -31,6 +31,15 @@ use super::{prepared_statements, protocol_io, startup_cancel};
 /// When the buffer reaches this size, it will be flushed to avoid excessive memory usage.
 const BUFFER_FLUSH_THRESHOLD: usize = 8192;
 
+/// Active bounded-memory streaming state for an in-flight large `'D'`/`'d'`/`'V'`
+/// backend frame started inside `recv_available()`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InFlightLargeFrame {
+    pub(crate) code_u8: u8,
+    pub(crate) remaining_payload: usize,
+    pub(crate) forwarded_bytes: u64,
+}
+
 /// COPY sub-protocol state for the backend connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CopyMode {
@@ -100,10 +109,9 @@ pub struct Server {
     /// early ErrorResponse or streamed rows while we await the next client message.
     pub(crate) has_in_flight_extended: bool,
 
-    /// True when `recv_available()` encountered a valid streaming message header
-    /// (`'D'`/`'d'`/`'V'`) exceeding the streaming threshold (`max_message_size`) and
-    /// deferred draining until `Flush`/`Sync` invokes `recv()`.
-    pub(crate) has_deferred_large_frame: bool,
+    /// Active chunked streaming state when `recv_available()` is forwarding a large
+    /// `'D'`/`'d'`/`'V'` frame (`> max_message_size`) without disabling `server_readable()`.
+    pub(crate) in_flight_large_frame: Option<InFlightLargeFrame>,
 
     /// Async mode state: true when using Flush messages instead of Sync.
     /// In async mode, the server doesn't wait for ReadyForQuery after each command.
@@ -497,6 +505,7 @@ impl Server {
         if self.pending_extended_copy_sync
             || self.ignore_till_sync
             || self.has_in_flight_extended
+            || self.in_flight_large_frame.is_some()
             || self.is_async()
         {
             warn!(
@@ -609,7 +618,7 @@ impl Server {
         self.pending_extended_copy_sync = false;
         self.ignore_till_sync = false;
         self.has_in_flight_extended = false;
-        self.has_deferred_large_frame = false;
+        self.in_flight_large_frame = None;
         Ok(())
     }
 
@@ -1210,7 +1219,7 @@ impl Server {
                         pending_extended_copy_sync: false,
                         ignore_till_sync: false,
                         has_in_flight_extended: false,
-                        has_deferred_large_frame: false,
+                        in_flight_large_frame: None,
                         data_available: false,
                         bad: false,
                         async_mode: false,

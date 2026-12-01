@@ -67,7 +67,9 @@ impl Drop for Object {
                 //        Body bytes still sit in the server socket. The next
                 //        client on this connection would read them as its own
                 //        protocol frames and corrupt its result set.
-                let must_evict = inner.obj.is_bad() || inner.obj.pending_large_message.is_some();
+                let must_evict = inner.obj.is_bad()
+                    || inner.obj.pending_large_message.is_some()
+                    || inner.obj.in_flight_large_frame.is_some();
                 if must_evict {
                     // Skip return_object so this connection never reaches the
                     // idle queue or a direct-handoff waiter. Update accounting

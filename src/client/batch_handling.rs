@@ -31,7 +31,8 @@ fn step_batch_dfa(
     msg_type: char,
     mut out: Option<&mut BytesMut>,
 ) -> bool {
-    let emit_leading_skipped = |state: &mut PreparedStatementState, out: &mut Option<&mut BytesMut>| {
+    let emit_leading_skipped = |state: &mut PreparedStatementState,
+                                out: &mut Option<&mut BytesMut>| {
         if state.batch_aborted {
             return;
         }
@@ -273,6 +274,17 @@ where
         );
 
         process_batch_responses_state(&mut self.prepared, response, is_final_chunk)
+    }
+
+    /// Advance the batch DFA cursor when a large streaming backend message
+    /// (`'D'`/`'d'`/`'V'`) starts via `ServerAvailable::LargeChunk`, returning any
+    /// synthetic `ParseComplete` prefix that must be written ahead of the header.
+    pub(crate) fn advance_batch_for_streaming_start(&mut self, msg_type: char) -> BytesMut {
+        let mut prefix = BytesMut::new();
+        if !self.prepared.batch_operations.is_empty() {
+            let _ = step_batch_dfa(&mut self.prepared, msg_type, Some(&mut prefix));
+        }
+        prefix
     }
 }
 

@@ -300,8 +300,7 @@ where
                 .map(NextClientMessage::Message);
         }
 
-        let watch_server = (server.has_in_flight_extended || server.pending_extended_copy_sync)
-            && !server.has_deferred_large_frame;
+        let watch_server = server.has_in_flight_extended || server.pending_extended_copy_sync;
 
         // If the backend already has a complete framed message sitting inside `ServerStream`
         // (or decrypted inside `TlsStream`), drain it immediately instead of awaiting raw
@@ -350,16 +349,13 @@ where
             }
         }
 
-        let watch_server = (server.has_in_flight_extended || server.pending_extended_copy_sync)
-            && !server.has_deferred_large_frame;
+        let watch_server = server.has_in_flight_extended || server.pending_extended_copy_sync;
 
         // Re-check `ServerStream` after potential flush before parking in select!.
         if watch_server && server.has_complete_buffered_frame().await {
             return Ok(NextClientMessage::ServerReadable);
         }
 
-        // Only if a huge streaming message (`> max_message_size`) was deferred to `recv()`,
-        // wait directly for the client's next message (`Flush`/`Sync`).
         if !watch_server {
             return read_message_reuse(&mut self.read, &mut self.read_buf, self.max_memory_usage)
                 .await
@@ -757,7 +753,6 @@ where
 
         // All responses up to this Sync/Flush have been drained from the backend.
         server.has_in_flight_extended = false;
-        server.has_deferred_large_frame = false;
 
         // Only Sync ('S') closes the implicit pipeline transaction and emits ReadyForQuery
         // (postgres.c:5048-5066). On Flush ('H'), keep `pending_extended_copy_sync` and
@@ -1353,6 +1348,36 @@ where
                                             {
                                                 server.mark_bad(&format!(
                                                     "failed to write early server response to client {}: {err:?}",
+                                                    self.addr
+                                                ));
+                                                return Err(err);
+                                            }
+                                            self.stats.active_idle();
+                                            continue;
+                                        }
+                                        Ok(ServerAvailable::LargeChunk { start_code, bytes }) => {
+                                            self.stats.active_write();
+                                            if let Some(code) = start_code {
+                                                let prefix =
+                                                    self.advance_batch_for_streaming_start(code);
+                                                if !prefix.is_empty() {
+                                                    if let Err(err) =
+                                                        write_all_flush(&mut self.write, &prefix)
+                                                            .await
+                                                    {
+                                                        server.mark_bad(&format!(
+                                                            "failed to write streaming batch prefix to client {}: {err:?}",
+                                                            self.addr
+                                                        ));
+                                                        return Err(err);
+                                                    }
+                                                }
+                                            }
+                                            if let Err(err) =
+                                                write_all_flush(&mut self.write, &bytes).await
+                                            {
+                                                server.mark_bad(&format!(
+                                                    "failed to write streaming server chunk to client {}: {err:?}",
                                                     self.addr
                                                 ));
                                                 return Err(err);
