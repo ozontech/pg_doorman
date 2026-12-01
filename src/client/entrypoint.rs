@@ -113,6 +113,7 @@ pub async fn client_entrypoint_too_many_clients_already(
         Ok((ClientConnectionType::Startup, _)) => (
             // pass
         ),
+        Ok((ClientConnectionType::CleanEof, _)) => return Ok(()),
         Ok((ClientConnectionType::CancelQuery, bytes)) => {
             // Important: without configuring the TCP socket for cancel requests,
             // libpq-based clients (e.g., psycopg2) may emit a noisy stderr warning on cancellation
@@ -167,6 +168,7 @@ pub async fn client_entrypoint_too_many_clients_already_unix(
             return Ok(());
         }
         Ok((ClientConnectionType::Startup, _)) => (),
+        Ok((ClientConnectionType::CleanEof, _)) => return Ok(()),
         Ok((ClientConnectionType::CancelQuery, _)) => {
             // A cancel request arriving while the server is at capacity is a
             // no-op: we have no worker slot to forward it to. Report back the
@@ -227,7 +229,7 @@ pub async fn client_entrypoint(
                 )
                 .await
                 {
-                    Ok(mut client) => {
+                    Ok(Some(mut client)) => {
                         if log_client_connections {
                             info!(
                                 "[{}@{} #c{}] client connected from {addr} (TLS)",
@@ -253,6 +255,7 @@ pub async fn client_entrypoint(
                         }
                         result.map(|_| Some(session_info))
                     }
+                    Ok(None) => Ok(None),
                     Err(err) => Err(err),
                 }
             }
@@ -291,7 +294,10 @@ pub async fn client_entrypoint(
                         .await
                     }
 
-                    // Client probably disconnected rejecting our plain text connection.
+                    // Client disconnected cleanly after rejecting plain-text ('N'), e.g. sslmode=require.
+                    Ok((ClientConnectionType::CleanEof, _)) => Ok(None),
+
+                    // Client sent unexpected non-Startup packet after 'N'.
                     Ok((ClientConnectionType::Tls, _))
                     | Ok((ClientConnectionType::CancelQuery, _)) => {
                         crate::web::metrics::record_listener_rejection("protocol_error");
@@ -345,6 +351,9 @@ pub async fn client_entrypoint(
             )
             .await
         }
+
+        // Client closed socket cleanly before sending startup (e.g. TCP health probe).
+        Ok((ClientConnectionType::CleanEof, _)) => Ok(None),
 
         // Client wants to cancel a query.
         Ok((ClientConnectionType::CancelQuery, bytes)) => {
@@ -413,6 +422,8 @@ pub async fn client_entrypoint_unix(
             )
             .await
         }
+
+        Ok((ClientConnectionType::CleanEof, _)) => Ok(None),
 
         Ok((ClientConnectionType::Tls, _)) => {
             error_response_terminal(

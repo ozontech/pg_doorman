@@ -172,6 +172,22 @@ fn test_parse_params_rejects_trailing_bytes_after_terminator_and_invalid_utf8() 
         parse_params(bad_utf8),
         Err(Error::ProtocolSyncError(_))
     ));
+
+    // Missing final list terminator ('\0') after valid pair must fail closed (PG backend_startup.c).
+    let mut missing_list_term = BytesMut::new();
+    missing_list_term.put_slice(b"user\0postgres\0");
+    assert!(matches!(
+        parse_params(missing_list_term),
+        Err(Error::ProtocolSyncError(_))
+    ));
+
+    // Odd key without value followed by list terminator ('\0') must NOT be misparsed as empty value.
+    let mut odd_key_plus_term = BytesMut::new();
+    odd_key_plus_term.put_slice(b"user\0\0");
+    assert!(matches!(
+        parse_params(odd_key_plus_term),
+        Err(Error::ProtocolSyncError(_))
+    ));
 }
 
 #[test]

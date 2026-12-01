@@ -26,10 +26,14 @@ use super::buffer_pool::PooledBuffer;
 use super::core::{Client, PreparedStatementState};
 
 /// Type of connection received from client.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ClientConnectionType {
     Startup,
     Tls,
     CancelQuery,
+    /// Client closed the socket cleanly before sending any startup bytes
+    /// (e.g., load-balancer TCP health probe or `sslmode=require` disconnect after `'N'`).
+    CleanEof,
 }
 
 /// Maximum permitted StartupMessage packet length in bytes (including the 4-byte length field).
@@ -51,7 +55,7 @@ where
             Ok(0) => {
                 if read_so_far == 0 {
                     log::debug!("Client closed connection cleanly before sending StartupMessage");
-                    return Err(Error::ClientBadStartup);
+                    return Ok((ClientConnectionType::CleanEof, BytesMut::new()));
                 }
                 return Err(Error::ProtocolSyncError(format!(
                     "Truncated client startup header: received {read_so_far} of 4 bytes before EOF"
@@ -81,16 +85,35 @@ where
     let code = bytes.get_i32();
 
     match code {
-        // Client is requesting SSL (TLS).
-        SSL_REQUEST_CODE => Ok((ClientConnectionType::Tls, bytes)),
+        // Client is requesting SSL (TLS): exact 8-byte SSLRequest packet.
+        SSL_REQUEST_CODE => {
+            if !bytes.is_empty() {
+                return Err(Error::ProtocolSyncError(format!(
+                    "Invalid SSLRequest packet length: expected 8 bytes, got {len}"
+                )));
+            }
+            Ok((ClientConnectionType::Tls, bytes))
+        }
 
         // Client wants to use plain text, requesting regular startup.
         PROTOCOL_VERSION_NUMBER => Ok((ClientConnectionType::Startup, bytes)),
 
-        // Client is requesting to cancel a running query (plain text connection).
-        CANCEL_REQUEST_CODE => Ok((ClientConnectionType::CancelQuery, bytes)),
+        // Client is requesting to cancel a running query (exact 16-byte v3.0 CancelRequest).
+        CANCEL_REQUEST_CODE => {
+            if bytes.len() != 8 {
+                return Err(Error::ProtocolSyncError(format!(
+                    "Invalid CancelRequest packet length: expected 16 bytes, got {len}"
+                )));
+            }
+            Ok((ClientConnectionType::CancelQuery, bytes))
+        }
 
         REQUEST_GSSENCMODE_CODE => {
+            if !bytes.is_empty() {
+                return Err(Error::ProtocolSyncError(format!(
+                    "Invalid GSSENCRequest packet length: expected 8 bytes, got {len}"
+                )));
+            }
             // Rejecting client request for GSSENCMODE.
             let mut no = BytesMut::new();
             no.put_u8(b'G');
@@ -114,9 +137,11 @@ pub async fn startup_tls(
     tls_acceptor: tokio_native_tls::TlsAcceptor,
     connection_id: u64,
 ) -> Result<
-    Client<
-        ReadHalf<tokio_native_tls::TlsStream<TcpStream>>,
-        WriteHalf<tokio_native_tls::TlsStream<TcpStream>>,
+    Option<
+        Client<
+            ReadHalf<tokio_native_tls::TlsStream<TcpStream>>,
+            WriteHalf<tokio_native_tls::TlsStream<TcpStream>>,
+        >,
     >,
     Error,
 > {
@@ -180,14 +205,19 @@ pub async fn startup_tls(
                 ssl_ptr,
             )
             .await
+            .map(Some)
         }
 
         Ok((ClientConnectionType::CancelQuery, bytes)) => {
             CANCEL_CONNECTION_COUNTER.fetch_add(1, Ordering::Relaxed);
             let (read, write) = split(stream);
             // Continue with cancel query request.
-            Client::cancel(read, write, addr, bytes, client_server_map).await
+            Client::cancel(read, write, addr, bytes, client_server_map)
+                .await
+                .map(Some)
         }
+
+        Ok((ClientConnectionType::CleanEof, _)) => Ok(None),
 
         Ok((ClientConnectionType::Tls, _)) => {
             crate::web::metrics::record_listener_rejection("protocol_error");
@@ -493,6 +523,12 @@ where
         mut bytes: BytesMut, // The rest of the startup message.
         client_server_map: ClientServerMap,
     ) -> Result<Client<S, T>, Error> {
+        if bytes.len() < 8 {
+            return Err(Error::ProtocolSyncError(format!(
+                "Truncated CancelRequest body: expected 8 bytes, got {}",
+                bytes.len()
+            )));
+        }
         let target_process_id = bytes.get_i32();
         let target_secret_key = bytes.get_i32();
         // In cancel mode, connection_id stores the target's process_id for lookup.
@@ -535,15 +571,56 @@ mod tests {
 
     #[tokio::test]
     async fn get_startup_clean_eof_vs_truncated_header() {
-        // Clean 0-byte EOF (e.g., load balancer TCP health probe) -> ClientBadStartup
+        // Clean 0-byte EOF (e.g., load balancer TCP health probe) -> CleanEof (no error/metric noise)
         let (writer, mut reader) = tokio::io::duplex(64);
         drop(writer);
-        let err = get_startup(&mut reader).await.err().unwrap();
-        assert!(matches!(err, Error::ClientBadStartup));
+        let (kind, body) = get_startup(&mut reader).await.unwrap();
+        assert_eq!(kind, ClientConnectionType::CleanEof);
+        assert!(body.is_empty());
 
         // Truncated 2-byte header before EOF -> ProtocolSyncError
         let (mut writer, mut reader) = tokio::io::duplex(64);
         writer.write_all(&[0u8, 0u8]).await.unwrap();
+        drop(writer);
+        let err = get_startup(&mut reader).await.err().unwrap();
+        assert!(matches!(err, Error::ProtocolSyncError(_)));
+    }
+
+    #[tokio::test]
+    async fn get_startup_rejects_short_cancel_request_and_trailing_ssl_bytes_without_panic() {
+        // 8-byte CancelRequest (missing pid + secret_key) must fail closed without panicking.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&8_i32.to_be_bytes()).await.unwrap();
+        writer
+            .write_all(&CANCEL_REQUEST_CODE.to_be_bytes())
+            .await
+            .unwrap();
+        drop(writer);
+        let err = get_startup(&mut reader).await.err().unwrap();
+        assert!(matches!(err, Error::ProtocolSyncError(_)));
+
+        // Valid 16-byte CancelRequest succeeds with 8-byte payload.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&16_i32.to_be_bytes()).await.unwrap();
+        writer
+            .write_all(&CANCEL_REQUEST_CODE.to_be_bytes())
+            .await
+            .unwrap();
+        writer.write_all(&1234_i32.to_be_bytes()).await.unwrap();
+        writer.write_all(&5678_i32.to_be_bytes()).await.unwrap();
+        drop(writer);
+        let (kind, body) = get_startup(&mut reader).await.unwrap();
+        assert_eq!(kind, ClientConnectionType::CancelQuery);
+        assert_eq!(body.len(), 8);
+
+        // 12-byte SSLRequest (trailing garbage) must fail closed.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&12_i32.to_be_bytes()).await.unwrap();
+        writer
+            .write_all(&SSL_REQUEST_CODE.to_be_bytes())
+            .await
+            .unwrap();
+        writer.write_all(&0_i32.to_be_bytes()).await.unwrap();
         drop(writer);
         let err = get_startup(&mut reader).await.err().unwrap();
         assert!(matches!(err, Error::ProtocolSyncError(_)));

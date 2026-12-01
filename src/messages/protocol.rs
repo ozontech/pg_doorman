@@ -260,6 +260,7 @@ pub fn parse_params(bytes: BytesMut) -> Result<HashMap<String, String>, Error> {
     let slice = bytes.as_ref();
     let mut result = HashMap::new();
     let mut pos = 0usize;
+    let mut saw_terminator = false;
 
     while pos < slice.len() {
         // An empty parameter name ('\0') terminates the startup parameter list.
@@ -270,6 +271,7 @@ pub fn parse_params(bytes: BytesMut) -> Result<HashMap<String, String>, Error> {
                         .to_string(),
                 ));
             }
+            saw_terminator = true;
             break;
         }
 
@@ -306,6 +308,13 @@ pub fn parse_params(bytes: BytesMut) -> Result<HashMap<String, String>, Error> {
         pos += val_rel_end + 1;
 
         let _ = result.insert(key.to_string(), value.to_string());
+    }
+
+    if !saw_terminator {
+        return Err(Error::ProtocolSyncError(
+            "Invalid client startup message: missing final NUL parameter list terminator"
+                .to_string(),
+        ));
     }
 
     if result.is_empty() {

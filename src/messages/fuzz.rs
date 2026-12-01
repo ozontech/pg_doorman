@@ -5,9 +5,9 @@ mod fuzz_tests {
 
     #[test]
     fn fuzz_parse_params_basic() {
-        // Valid case: key-value pair
+        // Valid case: key-value pair + mandatory NUL list terminator
         let mut bytes = BytesMut::new();
-        bytes.put_slice(b"user\0postgres\0");
+        bytes.put_slice(b"user\0postgres\0\0");
         assert!(parse_params(bytes).is_ok());
     }
 
@@ -31,7 +31,7 @@ mod fuzz_tests {
     fn fuzz_parse_startup_no_user() {
         // Missing required 'user' parameter
         let mut bytes = BytesMut::new();
-        bytes.put_slice(b"database\0testdb\0");
+        bytes.put_slice(b"database\0testdb\0\0");
         let result = parse_startup(bytes);
         assert!(result.is_err());
     }
@@ -39,7 +39,7 @@ mod fuzz_tests {
     #[test]
     fn fuzz_parse_startup_with_user() {
         let mut bytes = BytesMut::new();
-        bytes.put_slice(b"user\0postgres\0database\0testdb\0");
+        bytes.put_slice(b"user\0postgres\0database\0testdb\0\0");
         let result = parse_startup(bytes);
         assert!(result.is_ok());
     }
