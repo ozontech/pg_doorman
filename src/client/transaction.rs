@@ -248,80 +248,94 @@ where
         &mut self,
         server: &mut Server,
     ) -> Result<NextClientMessage, Error> {
-        // Fast path: if the client already has a message ready (or no extended messages are
-        // pending/in-flight), use the 3-level strategy with zero extra syscalls on hot path.
-        if !server.has_in_flight_extended {
-            let has_buffered_extended =
-                !self.buffer.is_empty() && !server.in_copy_mode() && !server.ignore_till_sync();
+        let has_buffered_extended =
+            !self.buffer.is_empty() && !server.in_copy_mode() && !server.ignore_till_sync();
 
-            if !has_buffered_extended {
-                let mut read_fut = std::pin::pin!(read_message_reuse(
-                    &mut self.read,
-                    &mut self.read_buf,
-                    self.max_memory_usage
-                ));
+        // Fast hot path: no in-flight or buffered extended messages -> original
+        // 3-level strategy with zero extra syscalls.
+        if !server.has_in_flight_extended && !has_buffered_extended {
+            let mut read_fut = std::pin::pin!(read_message_reuse(
+                &mut self.read,
+                &mut self.read_buf,
+                self.max_memory_usage
+            ));
 
-                let instant = poll_fn(|cx| match read_fut.as_mut().poll(cx) {
-                    Poll::Ready(result) => Poll::Ready(Some(result)),
-                    Poll::Pending => Poll::Ready(None),
-                })
-                .await;
+            let instant = poll_fn(|cx| match read_fut.as_mut().poll(cx) {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending => Poll::Ready(None),
+            })
+            .await;
 
-                if let Some(result) = instant {
-                    return result.map(NextClientMessage::Message);
-                }
+            if let Some(result) = instant {
+                return result.map(NextClientMessage::Message);
+            }
 
-                if let Ok(result) =
-                    tokio::time::timeout(Duration::from_millis(100), &mut read_fut).await
-                {
-                    return result.map(NextClientMessage::Message);
-                }
+            if let Ok(result) =
+                tokio::time::timeout(Duration::from_millis(100), &mut read_fut).await
+            {
+                return result.map(NextClientMessage::Message);
+            }
 
-                loop {
-                    tokio::select! {
-                        biased;
-                        result = &mut read_fut => {
-                            return result.map(NextClientMessage::Message);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut read_fut => {
+                        return result.map(NextClientMessage::Message);
+                    }
+                    _ = server.server_readable() => {
+                        if server.check_server_alive() {
+                            continue;
                         }
-                        _ = server.server_readable() => {
-                            if server.check_server_alive() {
-                                continue;
-                            }
-                            return Ok(NextClientMessage::ServerDead);
-                        }
+                        return Ok(NextClientMessage::ServerDead);
                     }
                 }
             }
+        }
 
-            // Buffered extended-protocol messages exist without Sync/Flush yet.
-            // Use cancel-safe `fill_buf()` with a short coalesce window (2 ms) so
-            // multi-packet Sync batches still coalesce while pipeline clients that
-            // pause without Flush/Sync get immediate backend execution and early
-            // ErrorResponse delivery (matching PostgreSQL elog.c:pq_flush()).
-            if !self.read.buffer().is_empty() {
-                return read_message_reuse(&mut self.read, &mut self.read_buf, self.max_memory_usage)
-                    .await
-                    .map(NextClientMessage::Message);
-            }
+        // If client already has buffered bytes, read the next client message immediately.
+        if !self.read.buffer().is_empty() {
+            return read_message_reuse(&mut self.read, &mut self.read_buf, self.max_memory_usage)
+                .await
+                .map(NextClientMessage::Message);
+        }
 
-            match tokio::time::timeout(Duration::from_millis(2), self.read.fill_buf()).await {
-                Ok(Ok(_)) => {
-                    return read_message_reuse(
-                        &mut self.read,
-                        &mut self.read_buf,
-                        self.max_memory_usage,
-                    )
-                    .await
-                    .map(NextClientMessage::Message);
+        let watch_server = server.has_in_flight_extended && !server.has_partial_buffered_frame;
+
+        // If the backend already has a complete framed message sitting inside `BufStream`
+        // (or decrypted inside `TlsStream`), drain it immediately instead of awaiting raw
+        // socket readiness (which would miss already-buffered userspace bytes).
+        if watch_server && server.has_complete_buffered_frame().await {
+            return Ok(NextClientMessage::ServerReadable);
+        }
+
+        // Buffered extended-protocol messages exist without Sync/Flush yet (both for the
+        // first pipelined query and for subsequent queries after `has_in_flight_extended`
+        // is already set). Wait up to 2 ms for coalescing before flushing to PostgreSQL so
+        // multi-packet Sync batches still coalesce while paused pipeline clients receive
+        // early ErrorResponse delivery (matching PostgreSQL elog.c:pq_flush()).
+        if has_buffered_extended {
+            let coalesce_timer = tokio::time::sleep(Duration::from_millis(2));
+            tokio::pin!(coalesce_timer);
+            tokio::select! {
+                biased;
+                fill_res = self.read.fill_buf() => {
+                    return match fill_res {
+                        Ok(_) => read_message_reuse(
+                            &mut self.read,
+                            &mut self.read_buf,
+                            self.max_memory_usage,
+                        )
+                        .await
+                        .map(NextClientMessage::Message),
+                        Err(err) => Err(Error::SocketError(format!(
+                            "Error reading from client socket: {err:?}"
+                        ))),
+                    };
                 }
-                Ok(Err(err)) => {
-                    return Err(Error::SocketError(format!(
-                        "Error reading from client socket: {err:?}"
-                    )));
+                _ = server.server_readable(), if watch_server => {
+                    return Ok(NextClientMessage::ServerReadable);
                 }
-                Err(_) => {
-                    // Client paused with buffered extended messages: flush them to PG
-                    // now so the backend can start executing and emit any early ErrorResponse.
+                _ = &mut coalesce_timer => {
                     if !self.buffer.is_empty() {
                         server
                             .send_and_flush_timeout(&self.buffer, Duration::from_secs(5))
@@ -334,15 +348,25 @@ where
             }
         }
 
-        // In-flight extended pipeline mode: race cancel-safe `self.read.fill_buf()` against
-        // `server.server_readable()` so zero client bytes are ever dropped if the server
-        // wakes up simultaneously with a partial client frame.
-        if !self.read.buffer().is_empty() {
+        let watch_server = server.has_in_flight_extended && !server.has_partial_buffered_frame;
+
+        // Re-check BufStream after potential flush before parking in select!.
+        if watch_server && server.has_complete_buffered_frame().await {
+            return Ok(NextClientMessage::ServerReadable);
+        }
+
+        // If `recv_available()` left a partial frame in `BufStream` (PG 8 KiB mid-frame
+        // flush), do not race `server_readable()` — wait directly for the client's next
+        // message (`Flush`/`Sync` will invoke `server.recv()` to drain the partial frame).
+        if !watch_server {
             return read_message_reuse(&mut self.read, &mut self.read_buf, self.max_memory_usage)
                 .await
                 .map(NextClientMessage::Message);
         }
 
+        // In-flight extended pipeline mode: race cancel-safe `self.read.fill_buf()` against
+        // `server.server_readable()` so zero client bytes are ever dropped if the server
+        // wakes up simultaneously with a partial client frame.
         tokio::select! {
             biased;
             fill_res = self.read.fill_buf() => {
@@ -555,6 +579,13 @@ where
         server: &mut Server,
         query_start_at: quanta::Instant,
     ) -> Result<TransactionAction, Error> {
+        // PostgreSQL discards all messages (including 'Q') while `ignore_till_sync`
+        // is active (postgres.c:4839). Forward into buffer without waiting for 'Z'.
+        if server.ignore_till_sync() {
+            self.buffer.put(&message[..]);
+            return Ok(TransactionAction::Continue);
+        }
+
         // Simple query always ends with ReadyForQuery, so disable async mode
         // to wait for 'Z' instead of using expected_responses counter
         server.set_async_mode(false);
@@ -590,6 +621,11 @@ where
         server: &mut Server,
         query_start_at: quanta::Instant,
     ) -> Result<TransactionAction, Error> {
+        if server.ignore_till_sync() {
+            self.buffer.put(&message[..]);
+            return Ok(TransactionAction::Continue);
+        }
+
         server.set_async_mode(false);
         server.set_expected_responses(0);
 
@@ -710,22 +746,24 @@ where
         // Do NOT send deferred eviction Closes here — Close ('C') is illegal during COPY IN.
         if server.in_copy_mode() {
             server.mark_extended_copy_mode();
+            server.has_in_flight_extended = false;
             server.has_pending_cache_entries = false;
             self.buffer.clear();
             self.prepared.reset_batch();
             return Ok(TransactionAction::Continue);
         }
 
-        server.pending_extended_copy_sync = false;
+        // All responses up to this Sync/Flush have been drained from the backend.
         server.has_in_flight_extended = false;
-        if code == 'S' {
-            server.clear_ignore_till_sync();
-        }
+        server.has_partial_buffered_frame = false;
 
-        // Batch is complete — send deferred eviction Close messages only when the
-        // backend is NOT in `ignore_till_sync` (sending Close+Sync during an aborted
-        // pipeline would prematurely clear PostgreSQL's ignore_till_sync state).
-        if !server.ignore_till_sync() {
+        // Only Sync ('S') closes the implicit pipeline transaction and emits ReadyForQuery
+        // (postgres.c:5048-5066). On Flush ('H'), keep `pending_extended_copy_sync` and
+        // `async_mode` armed so a mid-pipeline disconnect fails closed in checkin_cleanup(),
+        // and defer eviction Closes (which emit `Close + Sync`) until Sync.
+        if code == 'S' {
+            server.pending_extended_copy_sync = false;
+            server.clear_ignore_till_sync();
             server.send_deferred_eviction_closes().await?;
         }
 
@@ -1295,6 +1333,10 @@ where
                                             }
                                             if server.in_copy_mode() {
                                                 server.mark_extended_copy_mode();
+                                                if server.in_extended_copy_mode() {
+                                                    server.has_in_flight_extended = false;
+                                                    self.prepared.reset_batch();
+                                                }
                                             }
                                             log_server_to_client(
                                                 &self.addr_str,
@@ -1302,7 +1344,15 @@ where
                                                 &response,
                                             );
                                             self.stats.active_write();
-                                            write_all_flush(&mut self.write, &response).await?;
+                                            if let Err(err) =
+                                                write_all_flush(&mut self.write, &response).await
+                                            {
+                                                server.mark_bad(&format!(
+                                                    "failed to write early server response to client {}: {err:?}",
+                                                    self.addr
+                                                ));
+                                                return Err(err);
+                                            }
                                             self.stats.active_idle();
                                             continue;
                                         }

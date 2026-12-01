@@ -312,8 +312,11 @@ pub struct SkippedParse {
 pub enum BatchOperation {
     /// Parse was skipped (statement already on server)
     ParseSkipped { statement_name: String },
-    /// Parse was sent to server
+    /// Parse was sent to server (client expects ParseComplete)
     ParseSent { statement_name: String },
+    /// Parse was injected internally by the proxy during an in-flight pipeline
+    /// (server sends ParseComplete, proxy suppresses it so client stream stays aligned)
+    ParseInjected,
     /// Describe statement (produces ParameterDescription + RowDescription)
     Describe { statement_name: String },
     /// Describe portal (produces RowDescription only)
@@ -447,7 +450,7 @@ impl PreparedStatementState {
             .skip(self.batch_op_cursor)
         {
             match op {
-                BatchOperation::ParseSent { .. } => expected += 1,
+                BatchOperation::ParseSent { .. } | BatchOperation::ParseInjected => expected += 1,
                 BatchOperation::Bind { .. } => expected += 1,
                 BatchOperation::Describe { .. } => {
                     expected += if i == self.batch_op_cursor && self.describe_got_param_desc {

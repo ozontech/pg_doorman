@@ -68,6 +68,30 @@ where
                 }
                 // Get the server-side name (may be async_name for async clients)
                 let server_name = cached.server_name().to_string();
+                if (server.has_in_flight_extended || server.is_async())
+                    && !server.has_prepared_statement(&server_name)
+                {
+                    // Never inject a synchronous `Parse + Sync` roundtrip while an extended
+                    // pipeline is open — doing so would drain earlier in-flight responses into
+                    // `tokio::io::sink()` and commit the implicit pipeline transaction early.
+                    // Instead, queue Parse directly in `self.buffer` and mark `ParseInjected`
+                    // so `batch_handling.rs` strips the proxy-internal ParseComplete ('1').
+                    self.register_parse_to_server_cache(
+                        false,
+                        &cached.hash,
+                        &cached.parse,
+                        &server_name,
+                        pool,
+                        server,
+                    )
+                    .await?;
+                    let parse_bytes = cached.parse.as_ref().to_bytes_with_name(&server_name)?;
+                    self.buffer.put(&parse_bytes[..]);
+                    self.prepared
+                        .batch_operations
+                        .push(BatchOperation::ParseInjected);
+                    return Ok(());
+                }
                 // In this case we want to send the parse message to the server
                 // since pgcat is initiating the prepared statement on this specific server
                 match self

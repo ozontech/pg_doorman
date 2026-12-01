@@ -408,15 +408,35 @@ async fn run_mock_pg_backend(
                     }
                     out_buf.clear();
                 } else if upper.contains("RESET") || upper.contains("DISCARD") {
-                    if upper.contains("DISCARD ALL") {
+                    let tag = if upper.contains("DISCARD ALL") {
                         prepared.clear();
-                    }
-                    out_buf.put_slice(&be_command_complete("RESET"));
+                        "DISCARD ALL"
+                    } else {
+                        "RESET"
+                    };
+                    out_buf.put_slice(&be_command_complete(tag));
                     out_buf.put_slice(&be_ready_for_query(b'I'));
                     if stream.write_all(&out_buf).await.is_err() {
                         return;
                     }
                     out_buf.clear();
+                } else if sql.trim() == "SELECT big_12k" {
+                    // Emulate PostgreSQL 19 `internal_putbytes()` (pqcomm.c:1285-1315):
+                    // emit 12 KiB of DataRows and flush strictly 8192 bytes (mid-frame!)
+                    // when `out_buf` reaches the 8 KiB `PqSendBuffer` threshold, leaving the
+                    // remainder buffered until Sync/Flush!
+                    let row_val = "A".repeat(120);
+                    for _ in 0..100 {
+                        out_buf.put_slice(&be_data_row_one_val(&row_val));
+                    }
+                    out_buf.put_slice(&be_command_complete("SELECT 100"));
+                    if out_buf.len() >= 8192 {
+                        let chunk = out_buf.split_to(8192);
+                        if stream.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                        let _ = stream.flush().await;
+                    }
                 } else if let Some(val) = sql.trim().strip_prefix("SELECT ") {
                     if val == "aaaa" {
                         out_buf.put_slice(&be_error("42703", "column \"aaaa\" does not exist"));
@@ -532,6 +552,23 @@ async fn run_mock_pg_backend(
                         return;
                     }
                     out_buf.clear();
+                } else if sql.trim() == "SELECT big_12k" {
+                    // Emulate PostgreSQL 19 `internal_putbytes()` (pqcomm.c:1285-1315):
+                    // emit 12 KiB of DataRows and flush strictly 8192 bytes (mid-frame!)
+                    // when `out_buf` reaches the 8 KiB `PqSendBuffer` threshold, leaving the
+                    // remainder buffered until Sync/Flush!
+                    let row_val = "A".repeat(120);
+                    for _ in 0..100 {
+                        out_buf.put_slice(&be_data_row_one_val(&row_val));
+                    }
+                    out_buf.put_slice(&be_command_complete("SELECT 100"));
+                    if out_buf.len() >= 8192 {
+                        let chunk = out_buf.split_to(8192);
+                        if stream.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                        let _ = stream.flush().await;
+                    }
                 } else if let Some(val) = sql.trim().strip_prefix("SELECT ") {
                     out_buf.put_slice(&be_data_row_one_val(val.trim_end_matches(';')));
                     out_buf.put_slice(&be_command_complete("SELECT 1"));
@@ -688,7 +725,8 @@ pool_size = 1
 }
 
 // =============================================================================
-// Tests for W0.3 (#4, #5, #6 -> upstream #285, #286, #287, #288, #289)
+// Integration tests for pipelined prepared statements, extended COPY IN,
+// and pipeline abort (#285, #286, #287, #288, #289)
 // =============================================================================
 
 #[tokio::test]
@@ -1115,4 +1153,173 @@ async fn issue_289_pipeline_error_with_flush_then_cached_query_flush_and_sync() 
             assert_eq!(parse_data_row_single(&b), "42");
         }
     }
+}
+
+#[tokio::test]
+async fn pg_8kib_mid_frame_flush_during_in_flight_pipeline_does_not_deadlock() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start().await;
+
+    let mut client = harness.connect_client().await;
+
+    // Send a pipelined query returning 12 KiB of DataRows WITHOUT Flush or Sync.
+    // After 2 ms proxy flushes to PG; mock PG flushes exactly 8192 bytes ending
+    // mid-DataRow (matching PG 19 pqcomm.c:1285-1315) and buffers the rest until Sync.
+    let mut req = Vec::new();
+    req.extend_from_slice(&fe_parse("", "SELECT big_12k"));
+    req.extend_from_slice(&fe_bind("", ""));
+    req.extend_from_slice(&fe_describe_portal(""));
+    req.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&req).await.unwrap();
+    client.flush().await.unwrap();
+
+    // Pause long enough for early flush + PG's 8192-byte mid-frame flush to hit recv_available().
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Now send Sync: proxy MUST NOT be deadlocked in recv_available() and MUST deliver
+    // all 100 DataRows + CommandComplete + ReadyForQuery in intact framing!
+    client.write_all(&fe_sync()).await.unwrap();
+    client.flush().await.unwrap();
+
+    let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, '1');
+    let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, '2');
+    let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, 'T');
+
+    let mut row_count = 0usize;
+    loop {
+        let (c, b) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+        match c as char {
+            'D' => {
+                assert_eq!(parse_data_row_single(&b).len(), 120);
+                row_count += 1;
+            }
+            'C' => {
+                assert_eq!(b, b"SELECT 100\0");
+                break;
+            }
+            other => panic!("unexpected backend msg '{other}' during 12 KiB pipeline"),
+        }
+    }
+    assert_eq!(row_count, 100);
+
+    let (c, b) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, 'Z');
+    assert_eq!(b, vec![b'I']);
+}
+
+#[tokio::test]
+async fn second_pipelined_query_flushes_early_after_valid_first_query() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start().await;
+
+    let mut client = harness.connect_client().await;
+
+    // Query 1: valid, <8 KiB, no Flush/Sync -> triggers 2 ms early flush and sets has_in_flight_extended.
+    let mut q1 = Vec::new();
+    q1.extend_from_slice(&fe_parse("", "SELECT 1"));
+    q1.extend_from_slice(&fe_bind("", ""));
+    q1.extend_from_slice(&fe_describe_portal(""));
+    q1.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&q1).await.unwrap();
+    client.flush().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Query 2: failing, no Flush/Sync -> MUST also flush after 2 ms and surface ErrorResponse early!
+    let mut q2 = Vec::new();
+    q2.extend_from_slice(&fe_parse("", "SELECT aaaa"));
+    q2.extend_from_slice(&fe_bind("", ""));
+    q2.extend_from_slice(&fe_describe_portal(""));
+    q2.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&q2).await.unwrap();
+    client.flush().await.unwrap();
+
+    // PG flushes buffered Q1 responses followed by Q2's ErrorResponse ('E') before Sync!
+    let mut got_error = false;
+    for _ in 0..8 {
+        let (c, b) = read_be_msg_timeout(&mut client, Duration::from_millis(500)).await;
+        if c == b'E' {
+            assert_eq!(parse_error_sqlstate(&b), "42703");
+            got_error = true;
+            break;
+        }
+    }
+    assert!(got_error, "expected early ErrorResponse for second pipelined query");
+
+    // Finish pipeline with Sync -> ReadyForQuery('I')
+    client.write_all(&fe_sync()).await.unwrap();
+    client.flush().await.unwrap();
+    let (c, b) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, 'Z');
+    assert_eq!(b, vec![b'I']);
+}
+
+#[tokio::test]
+async fn bind_missing_on_server_during_in_flight_pipeline_preserves_q1_results() {
+    let _guard = TEST_HARNESS_LOCK.lock().await;
+    let harness = ProxyHarness::start().await;
+
+    let mut client = harness.connect_client().await;
+
+    // Step 1: prepare named statement "cached_s" in client cache (also goes to server #1),
+    // then force server reset via DEALLOCATE ALL on a simple query? No, DEALLOCATE is
+    // intercepted for client cache — use DISCARD ALL so the server drops prepared statements
+    // while the client keeps "cached_s" in its per-client cache!
+    let mut prep = Vec::new();
+    prep.extend_from_slice(&fe_parse("cached_s", "SELECT 77"));
+    prep.extend_from_slice(&fe_sync());
+    client.write_all(&prep).await.unwrap();
+    client.flush().await.unwrap();
+    let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, '1');
+    let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, 'Z');
+
+    // Clear server's prepared cache via DISCARD ALL (client still retains "cached_s" in its cache).
+    client.write_all(&fe_query("DISCARD ALL")).await.unwrap();
+    client.flush().await.unwrap();
+    let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, 'C');
+    let (c, _) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+    assert_eq!(c as char, 'Z');
+
+    // Step 2: start a pipeline with Q1 (no Flush/Sync) and pause >2 ms so has_in_flight_extended=true.
+    let mut q1 = Vec::new();
+    q1.extend_from_slice(&fe_parse("", "SELECT 11"));
+    q1.extend_from_slice(&fe_bind("", ""));
+    q1.extend_from_slice(&fe_describe_portal(""));
+    q1.extend_from_slice(&fe_execute("", 0));
+    client.write_all(&q1).await.unwrap();
+    client.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Step 3: send Bind + DescribePortal + Execute for "cached_s" (missing on server!) + Sync.
+    // Proxy must inject Parse into buffer (NOT Parse+Sync+sink) and suppress its ParseComplete!
+    let mut q2 = Vec::new();
+    q2.extend_from_slice(&fe_bind("", "cached_s"));
+    q2.extend_from_slice(&fe_describe_portal(""));
+    q2.extend_from_slice(&fe_execute("", 0));
+    q2.extend_from_slice(&fe_sync());
+    client.write_all(&q2).await.unwrap();
+    client.flush().await.unwrap();
+
+    // Expected exact sequence:
+    //   Q1: '1', '2', 'T', 'D'("11"), 'C'
+    //   Q2: '2', 'T', 'D'("77"), 'C'  (NO spurious '1' from proxy-injected Parse!)
+    //   Sync: 'Z'('I')
+    let expected = ['1', '2', 'T', 'D', 'C', '2', 'T', 'D', 'C', 'Z'];
+    let mut got_codes = Vec::new();
+    let mut got_rows = Vec::new();
+    for _ in 0..expected.len() {
+        let (c, b) = read_be_msg_timeout(&mut client, Duration::from_secs(3)).await;
+        got_codes.push(c as char);
+        if c == b'D' {
+            got_rows.push(parse_data_row_single(&b));
+        }
+    }
+    assert_eq!(got_codes, expected);
+    assert_eq!(got_rows, vec!["11".to_string(), "77".to_string()]);
 }

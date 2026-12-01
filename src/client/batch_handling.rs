@@ -24,11 +24,13 @@ pub(crate) const PARSE_COMPLETE_MSG: [u8; 5] = [b'1', 0, 0, 0, 4];
 
 /// Advance the batch DFA cursor for a single server response message, optionally
 /// writing synthetic `ParseComplete` messages into `out` (when `out` is `Some`).
+/// Returns `true` if the backend message itself should be forwarded to the client,
+/// or `false` if it must be suppressed (e.g. `ParseComplete` for `BatchOperation::ParseInjected`).
 fn step_batch_dfa(
     state: &mut PreparedStatementState,
     msg_type: char,
     mut out: Option<&mut BytesMut>,
-) {
+) -> bool {
     let emit_leading_skipped = |state: &mut PreparedStatementState, out: &mut Option<&mut BytesMut>| {
         if state.batch_aborted {
             return;
@@ -48,14 +50,18 @@ fn step_batch_dfa(
         // Asynchronous / out-of-band messages do not correspond to a batch operation.
         'N' | 'S' | 'A' => {}
 
-        // ParseComplete ('1') completes a ParseSent operation.
+        // ParseComplete ('1') completes a ParseSent (forwarded) or ParseInjected (suppressed).
         '1' => {
             emit_leading_skipped(state, &mut out);
-            if matches!(
-                state.batch_operations.get(state.batch_op_cursor),
-                Some(BatchOperation::ParseSent { .. })
-            ) {
-                state.batch_op_cursor += 1;
+            match state.batch_operations.get(state.batch_op_cursor) {
+                Some(BatchOperation::ParseSent { .. }) => {
+                    state.batch_op_cursor += 1;
+                }
+                Some(BatchOperation::ParseInjected) => {
+                    state.batch_op_cursor += 1;
+                    return false;
+                }
+                _ => {}
             }
         }
 
@@ -147,6 +153,8 @@ fn step_batch_dfa(
 
         _ => {}
     }
+
+    true
 }
 
 /// Core DFA transformation operating directly on `PreparedStatementState`.
@@ -160,15 +168,18 @@ pub(crate) fn process_batch_responses_state(
         return response;
     }
 
-    let need_injection = !state.skipped_parses.is_empty()
-        && state
-            .batch_operations
-            .get(state.batch_op_cursor..)
-            .unwrap_or(&[])
-            .iter()
-            .any(|op| matches!(op, BatchOperation::ParseSkipped { .. }));
+    let remaining_ops = state
+        .batch_operations
+        .get(state.batch_op_cursor..)
+        .unwrap_or(&[]);
+    let need_rewrite = remaining_ops.iter().any(|op| {
+        matches!(
+            op,
+            BatchOperation::ParseSkipped { .. } | BatchOperation::ParseInjected
+        )
+    });
 
-    if !need_injection {
+    if !need_rewrite {
         // Fast zero-allocation path: advance DFA cursor in place without copying response.
         let mut pos = 0;
         while pos + 5 <= response.len() {
@@ -183,7 +194,7 @@ pub(crate) fn process_batch_responses_state(
             if msg_end > response.len() {
                 break;
             }
-            step_batch_dfa(state, msg_type, None);
+            let _ = step_batch_dfa(state, msg_type, None);
             pos = msg_end;
         }
         return response;
@@ -213,8 +224,9 @@ pub(crate) fn process_batch_responses_state(
             break;
         }
 
-        step_batch_dfa(state, msg_type, Some(&mut new_response));
-        new_response.extend_from_slice(&response[pos..msg_end]);
+        if step_batch_dfa(state, msg_type, Some(&mut new_response)) {
+            new_response.extend_from_slice(&response[pos..msg_end]);
+        }
         pos = msg_end;
     }
 
@@ -398,5 +410,38 @@ mod tests {
         chunk2.extend_from_slice(&msg(b'C', b"SELECT 1\0"));
         let out2 = process_batch_responses_state(&mut state, chunk2, true);
         assert_eq!(decode_codes(&out2), vec!['C', '1']);
+    }
+
+    #[test]
+    fn parse_injected_suppresses_proxy_internal_parse_complete() {
+        let mut state = PreparedStatementState::new(true, 0);
+        state.batch_operations = vec![
+            BatchOperation::ParseSent {
+                statement_name: "DOORMAN_1".into(),
+            },
+            BatchOperation::Bind {
+                statement_name: "DOORMAN_1".into(),
+            },
+            BatchOperation::Execute,
+            BatchOperation::ParseInjected,
+            BatchOperation::Bind {
+                statement_name: "DOORMAN_2".into(),
+            },
+            BatchOperation::Execute,
+        ];
+        assert_eq!(state.remaining_expected_responses(), 6);
+
+        let mut raw = BytesMut::new();
+        raw.extend_from_slice(&msg(b'1', &[])); // Q1 ParseComplete (forwarded)
+        raw.extend_from_slice(&msg(b'2', &[])); // Q1 BindComplete
+        raw.extend_from_slice(&msg(b'C', b"SELECT 1\0")); // Q1 CommandComplete
+        raw.extend_from_slice(&msg(b'1', &[])); // ParseInjected ParseComplete (SUPPRESSED!)
+        raw.extend_from_slice(&msg(b'2', &[])); // Q2 BindComplete
+        raw.extend_from_slice(&msg(b'C', b"SELECT 1\0")); // Q2 CommandComplete
+        raw.extend_from_slice(&msg(b'Z', b"I"));
+
+        let out = process_batch_responses_state(&mut state, raw, true);
+        assert_eq!(decode_codes(&out), vec!['1', '2', 'C', '2', 'C', 'Z']);
+        assert_eq!(state.remaining_expected_responses(), 0);
     }
 }

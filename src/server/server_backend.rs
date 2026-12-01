@@ -36,12 +36,14 @@ const BUFFER_FLUSH_THRESHOLD: usize = 8192;
 pub(crate) enum CopyMode {
     #[default]
     None,
-    /// COPY started from Simple Query ('Q') or COPY OUT.
+    /// COPY IN started from Simple Query ('Q').
     /// After CopyDone/CopyFail, PostgreSQL immediately emits CommandComplete/Error + ReadyForQuery.
     Simple,
     /// COPY FROM STDIN started from Extended Query ('P'/'B'/'D'/'E' + 'S'/'H').
     /// After CopyDone/CopyFail, PostgreSQL buffers CommandComplete/Error until the client sends Sync/Flush.
-    Extended,
+    ExtendedIn,
+    /// COPY TO STDOUT (streaming server -> client, terminated by CommandComplete).
+    CopyOut,
 }
 
 /// Represents a connection to a PostgreSQL server (backend).
@@ -97,6 +99,12 @@ pub struct Server {
     /// before Sync/Flush (e.g. pipeline client paused), so the backend may emit
     /// early ErrorResponse or streamed rows while we await the next client message.
     pub(crate) has_in_flight_extended: bool,
+
+    /// True when `recv_available()` left a partial frame (e.g. PostgreSQL 8 KiB
+    /// `PqSendBuffer` mid-frame flush) untouched inside `BufStream`. Prevents
+    /// re-polling `server_readable()` (which would spin on cached readiness) until
+    /// `recv()` consumes the rest of the frame on `Flush`/`Sync`.
+    pub(crate) has_partial_buffered_frame: bool,
 
     /// Async mode state: true when using Flush messages instead of Sync.
     /// In async mode, the server doesn't wait for ReadyForQuery after each command.
@@ -417,14 +425,15 @@ impl Server {
     /// Returns true if the server is in extended-query COPY FROM STDIN mode.
     #[inline(always)]
     pub(crate) fn in_extended_copy_mode(&self) -> bool {
-        self.copy_mode == CopyMode::Extended
+        self.copy_mode == CopyMode::ExtendedIn
     }
 
-    /// Promote active COPY IN mode to extended-query COPY mode.
+    /// Promote active Simple COPY IN mode to extended-query COPY IN mode.
+    /// Never promotes `CopyMode::CopyOut`.
     #[inline(always)]
     pub(crate) fn mark_extended_copy_mode(&mut self) {
-        if self.copy_mode != CopyMode::None {
-            self.copy_mode = CopyMode::Extended;
+        if self.copy_mode == CopyMode::Simple {
+            self.copy_mode = CopyMode::ExtendedIn;
         }
     }
 
@@ -444,6 +453,12 @@ impl Server {
     #[inline(always)]
     pub(crate) fn clear_ignore_till_sync(&mut self) {
         self.ignore_till_sync = false;
+    }
+
+    /// Non-blockingly check whether `BufStream` already holds at least one complete
+    /// backend frame (or a flushed `ErrorResponse`) ready to be drained without blocking.
+    pub(crate) async fn has_complete_buffered_frame(&mut self) -> bool {
+        protocol_io::has_complete_buffered_frame(self).await
     }
 
     /// Drain any currently available complete messages from the backend socket
@@ -480,15 +495,20 @@ impl Server {
                 self.address.host, self.address.database, self.address.username
             )));
         }
-        if self.pending_extended_copy_sync || self.ignore_till_sync || self.has_in_flight_extended {
+        if self.pending_extended_copy_sync
+            || self.ignore_till_sync
+            || self.has_in_flight_extended
+            || self.is_async()
+        {
             warn!(
-                "[{}@{}] server returned with unsynced extended/pipeline state pid={} (copy_sync={}, ignore_till_sync={}, in_flight={})",
+                "[{}@{}] server returned with unsynced extended/pipeline state pid={} (copy_sync={}, ignore_till_sync={}, in_flight={}, async={})",
                 self.address.username,
                 self.address.pool_name,
                 self.process_id,
                 self.pending_extended_copy_sync,
                 self.ignore_till_sync,
-                self.has_in_flight_extended
+                self.has_in_flight_extended,
+                self.is_async()
             );
             self.mark_bad("returned with unsynced extended/pipeline state");
             return Err(Error::ProtocolSyncError(format!(
@@ -590,6 +610,7 @@ impl Server {
         self.pending_extended_copy_sync = false;
         self.ignore_till_sync = false;
         self.has_in_flight_extended = false;
+        self.has_partial_buffered_frame = false;
         Ok(())
     }
 
@@ -1190,6 +1211,7 @@ impl Server {
                         pending_extended_copy_sync: false,
                         ignore_till_sync: false,
                         has_in_flight_extended: false,
+                        has_partial_buffered_frame: false,
                         data_available: false,
                         bad: false,
                         async_mode: false,

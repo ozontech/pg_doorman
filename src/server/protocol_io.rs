@@ -369,6 +369,7 @@ fn handle_ready_for_query(server: &mut Server, message: &mut BytesMut) -> Result
     server.data_available = false;
     server.ignore_till_sync = false;
     server.has_in_flight_extended = false;
+    server.has_partial_buffered_frame = false;
     server.pending_extended_copy_sync = false;
     Ok(())
 }
@@ -807,7 +808,7 @@ fn apply_backend_message(
 
         // CopyOutResponse: copy is starting from the server to the client.
         'H' => {
-            server.copy_mode = CopyMode::Simple;
+            server.copy_mode = CopyMode::CopyOut;
             server.data_available = true;
             return Ok(true);
         }
@@ -923,79 +924,154 @@ fn take_server_buffer(server: &mut Server) -> BytesMut {
     bytes
 }
 
-/// Non-blockingly check whether the backend has sent messages (for example an early
-/// `ErrorResponse` flushed via `elog.c:pq_flush()` during pipelining) and drain all
-/// currently buffered complete frames without waiting for `ReadyForQuery`.
+/// Inspect a non-blocking slice from `BufStream::poll_fill_buf()` to determine
+/// whether a complete PG wire frame can be consumed without blocking.
 ///
-/// Uses `AsyncBufRead::poll_fill_buf` so spurious readiness notifications consume zero
-/// bytes and TLS streams are never corrupted.
+/// PostgreSQL's `internal_putbytes()` (`pqcomm.c:1285-1315`) flushes its 8 KiB
+/// `PqSendBuffer` without aligning to protocol message boundaries. Attempting
+/// `read_message_body_reuse().await` on a mid-frame flush would block forever
+/// until the client sends `Flush`/`Sync`. We therefore require all `1 + len`
+/// bytes to be buffered already, EXCEPT for `ErrorResponse` ('E'), which
+/// PostgreSQL always flushes in full via `elog.c:pq_flush()`, and never start
+/// `pending_large_message` streaming inside `recv_available()`.
+enum FrameProbe {
+    /// Complete frame is already buffered in `BufStream` (or full `ErrorResponse`).
+    Ready,
+    /// Only a partial frame (or a large streaming frame) is buffered; leave untouched
+    /// in `BufStream` so `recv()` drains it once `Flush`/`Sync` arrives.
+    IncompleteOrLarge,
+    /// Malformed frame length (< 4 or > MAX_MESSAGE_SIZE).
+    InvalidLength(i32),
+}
+
+fn inspect_buffered_frame(buf: &[u8], max_message_size: i32) -> FrameProbe {
+    if buf.is_empty() {
+        return FrameProbe::IncompleteOrLarge;
+    }
+    // PostgreSQL always flushes ErrorResponse ('E') in full via `elog.c:pq_flush()`.
+    if buf[0] == b'E' {
+        if buf.len() >= 5 {
+            let msg_len = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+            if !(4..=MAX_MESSAGE_SIZE).contains(&msg_len) {
+                return FrameProbe::InvalidLength(msg_len);
+            }
+        }
+        return FrameProbe::Ready;
+    }
+    if buf.len() < 5 {
+        return FrameProbe::IncompleteOrLarge;
+    }
+    let code = buf[0] as char;
+    let msg_len = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    if !(4..=MAX_MESSAGE_SIZE).contains(&msg_len) {
+        return FrameProbe::InvalidLength(msg_len);
+    }
+    if max_message_size > 0 && msg_len > max_message_size && matches!(code, 'D' | 'd' | 'V') {
+        return FrameProbe::IncompleteOrLarge;
+    }
+    let frame_len = 1 + (msg_len as usize);
+    if buf.len() >= frame_len {
+        FrameProbe::Ready
+    } else {
+        FrameProbe::IncompleteOrLarge
+    }
+}
+
+/// Non-blockingly check whether `server.stream` already holds at least one
+/// complete backend frame (or a flushed `ErrorResponse`) in `BufStream`/socket.
+pub(crate) async fn has_complete_buffered_frame(server: &mut Server) -> bool {
+    let probe = poll_fn(|cx| match Pin::new(&mut server.stream).poll_fill_buf(cx) {
+        Poll::Pending => Poll::Ready(false),
+        Poll::Ready(Ok(&[])) => Poll::Ready(true), // EOF must be observed by recv_available
+        Poll::Ready(Ok(buf)) => {
+            let ready = !matches!(
+                inspect_buffered_frame(buf, server.max_message_size),
+                FrameProbe::IncompleteOrLarge
+            );
+            Poll::Ready(ready)
+        }
+        Poll::Ready(Err(_)) => Poll::Ready(true), // I/O error must be observed by recv_available
+    })
+    .await;
+    probe
+}
+
+/// Non-blockingly check whether the backend has sent complete messages (for example
+/// an early `ErrorResponse` flushed via `elog.c:pq_flush()` during pipelining) and
+/// drain all complete frames currently buffered without ever blocking on a mid-frame
+/// 8 KiB `PqSendBuffer` flush (`pqcomm.c:1285-1315`).
+///
+/// Uses `AsyncBufRead::poll_fill_buf` so spurious readiness notifications and partial
+/// frames consume zero bytes and TLS streams are never corrupted.
 pub(crate) async fn recv_available<C>(
     server: &mut Server,
-    mut client_stream: C,
+    _client_stream: C,
     mut client_server_parameters: Option<&mut ServerParameters>,
 ) -> Result<ServerAvailable, Error>
 where
     C: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    let initial_status = poll_fn(|cx| match Pin::new(&mut server.stream).poll_fill_buf(cx) {
-        Poll::Pending => Poll::Ready(Ok(None)),
-        Poll::Ready(Ok(buf)) => Poll::Ready(Ok(Some(buf.len()))),
-        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-    })
-    .await;
-
-    match initial_status {
-        Ok(None) => return Ok(ServerAvailable::WouldBlock),
-        Ok(Some(0)) => return Ok(ServerAvailable::Closed),
-        Ok(Some(_)) => {}
-        Err(err) => {
-            server.mark_bad(&format!("server read error while pipelining: {err}"));
-            return Err(Error::SocketError(format!(
-                "Error probing server stream: {err:?}"
-            )));
-        }
+    // If a deferred large message from an earlier recv() is pending, do not
+    // mis-parse its payload bytes as a header here.
+    if server.pending_large_message.is_some() {
+        return Ok(ServerAvailable::WouldBlock);
     }
 
+    let mut drained_any = false;
+
     loop {
+        let probe = poll_fn(|cx| match Pin::new(&mut server.stream).poll_fill_buf(cx) {
+            Poll::Pending => Poll::Ready(Ok(None)),
+            Poll::Ready(Ok(&[])) => Poll::Ready(Ok(Some(Err(0_i32)))), // EOF marker
+            Poll::Ready(Ok(buf)) => {
+                let fp = inspect_buffered_frame(buf, server.max_message_size);
+                Poll::Ready(Ok(Some(Ok(fp))))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+        })
+        .await;
+
+        match probe {
+            Ok(None) => break,
+            Ok(Some(Err(_eof))) => {
+                if drained_any {
+                    break;
+                }
+                return Ok(ServerAvailable::Closed);
+            }
+            Ok(Some(Ok(FrameProbe::IncompleteOrLarge))) => {
+                // Mid-frame 8 KiB flush or large streaming frame: leave bytes untouched
+                // in BufStream until Flush/Sync invokes recv(). Mark partial so the wait
+                // loop does not spin on Tokio's cached socket readiness flag.
+                server.has_partial_buffered_frame = true;
+                break;
+            }
+            Ok(Some(Ok(FrameProbe::InvalidLength(bad_len)))) => {
+                if bad_len > MAX_MESSAGE_SIZE {
+                    server.mark_bad(
+                        format!(
+                            "Message size limit exceeded: {bad_len} bytes (max: {MAX_MESSAGE_SIZE} bytes)"
+                        )
+                        .as_str(),
+                    );
+                    return Err(MaxMessageSize);
+                }
+                server.mark_bad(&format!("Invalid backend message length: {bad_len}"));
+                return Err(Error::ProtocolSyncError(format!(
+                    "Message length is too small: {bad_len}"
+                )));
+            }
+            Ok(Some(Ok(FrameProbe::Ready))) => {}
+            Err(err) => {
+                server.mark_bad(&format!("server read error while pipelining: {err}"));
+                return Err(Error::SocketError(format!(
+                    "Error probing server stream: {err:?}"
+                )));
+            }
+        }
+
         server.stats.wait_reading();
         let (code_u8, message_len) = read_message_header(&mut server.stream).await?;
-
-        if server.max_message_size > 0
-            && message_len > server.max_message_size
-            && matches!(code_u8 as char, 'D' | 'd' | 'V')
-        {
-            if !server.buffer.is_empty() {
-                server.pending_large_message = Some((code_u8, message_len));
-                server.data_available = true;
-                return Ok(ServerAvailable::Messages(take_server_buffer(server)));
-            }
-            let chunk = match code_u8 as char {
-                'D' => handle_large_data_row(server, &mut client_stream, code_u8, message_len).await?,
-                'd' => handle_large_copy_data(server, &mut client_stream, code_u8, message_len).await?,
-                'V' => {
-                    handle_large_function_call_response(
-                        server,
-                        &mut client_stream,
-                        code_u8,
-                        message_len,
-                    )
-                    .await?
-                }
-                _ => unreachable!(),
-            };
-            return Ok(ServerAvailable::Messages(chunk));
-        }
-
-        if message_len > MAX_MESSAGE_SIZE {
-            server.mark_bad(
-                format!(
-                    "Message size limit exceeded: {message_len} bytes (max: {MAX_MESSAGE_SIZE} bytes)"
-                )
-                .as_str(),
-            );
-            return Err(MaxMessageSize);
-        }
-
         let mut message = match read_message_body_reuse(
             &mut server.stream,
             &mut server.read_buf,
@@ -1014,27 +1090,20 @@ where
             }
         };
 
+        drained_any = true;
         server.buffer.put(&message[..]);
         let code = message.get_u8() as char;
         let _len = message.get_i32();
 
         let should_stop =
             apply_backend_message(server, code, &mut message, &mut client_server_parameters)?;
-        let more_bytes_ready = if should_stop
-            || code == 'E'
-            || server.buffer.len() >= BUFFER_FLUSH_THRESHOLD
-        {
-            false
-        } else {
-            poll_fn(|cx| match Pin::new(&mut server.stream).poll_fill_buf(cx) {
-                Poll::Ready(Ok(buf)) => Poll::Ready(!buf.is_empty()),
-                Poll::Pending | Poll::Ready(Err(_)) => Poll::Ready(false),
-            })
-            .await
-        };
-        if !more_bytes_ready {
+        if should_stop || code == 'E' || server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
             break;
         }
+    }
+
+    if !drained_any {
+        return Ok(ServerAvailable::WouldBlock);
     }
 
     Ok(ServerAvailable::Messages(take_server_buffer(server)))
