@@ -148,6 +148,14 @@ where
         pool: &ConnectionPool,
         server: &mut Server,
     ) -> Result<(), Error> {
+        // While PostgreSQL is skipping messages after an extended-protocol error
+        // (postgres.c:4578 `ignore_till_sync`), forward Parse verbatim without
+        // mutating caches or queuing batch operations that PG will discard.
+        if server.ignore_till_sync() {
+            self.buffer.put(&message[..]);
+            return Ok(());
+        }
+
         // Avoid parsing if prepared statements not enabled
         if !self.prepared.enabled {
             debug!(
@@ -291,6 +299,11 @@ where
                     .as_ref()
                     .to_bytes_with_name(&server_stmt_name)?;
                 self.buffer.put(&parse_bytes[..]);
+                self.prepared
+                    .batch_operations
+                    .push(BatchOperation::ParseSent {
+                        statement_name: server_stmt_name.clone(),
+                    });
             } else {
                 // We don't want to send the parse message to the server
                 // Track this skipped Parse - ParseComplete will be inserted before BindComplete in response
@@ -414,6 +427,11 @@ where
         pool: &ConnectionPool,
         server: &mut Server,
     ) -> Result<(), Error> {
+        if server.ignore_till_sync() {
+            self.buffer.put(&message[..]);
+            return Ok(());
+        }
+
         // Avoid parsing if prepared statements not enabled
         if !self.prepared.enabled {
             debug!(
@@ -543,6 +561,11 @@ where
         pool: &ConnectionPool,
         server: &mut Server,
     ) -> Result<(), Error> {
+        if server.ignore_till_sync() {
+            self.buffer.put(&message[..]);
+            return Ok(());
+        }
+
         // Avoid parsing if prepared statements not enabled
         if !self.prepared.enabled {
             debug!(
@@ -693,7 +716,16 @@ where
     /// For prepared statements: removes from cache and increments pending_close_complete counter.
     /// For others: adds data directly to self.buffer.
     #[inline]
-    pub(crate) fn process_close_immediate(&mut self, message: BytesMut) -> Result<(), Error> {
+    pub(crate) fn process_close_immediate(
+        &mut self,
+        message: BytesMut,
+        server: &Server,
+    ) -> Result<(), Error> {
+        if server.ignore_till_sync() {
+            self.buffer.put(&message[..]);
+            return Ok(());
+        }
+
         let close: Close = (&message).try_into()?;
 
         // Always add Close to buffer in extended query protocol
@@ -722,7 +754,6 @@ where
     pub(crate) fn reset_buffered_state(&mut self) {
         self.buffer.clear();
         self.prepared.pending_close_complete = 0;
-        self.prepared.skipped_parses.clear();
-        self.prepared.parses_sent_in_batch = 0;
+        self.prepared.reset_batch();
     }
 }

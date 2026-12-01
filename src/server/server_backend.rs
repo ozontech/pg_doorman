@@ -31,6 +31,19 @@ use super::{prepared_statements, protocol_io, startup_cancel};
 /// When the buffer reaches this size, it will be flushed to avoid excessive memory usage.
 const BUFFER_FLUSH_THRESHOLD: usize = 8192;
 
+/// COPY sub-protocol state for the backend connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CopyMode {
+    #[default]
+    None,
+    /// COPY started from Simple Query ('Q') or COPY OUT.
+    /// After CopyDone/CopyFail, PostgreSQL immediately emits CommandComplete/Error + ReadyForQuery.
+    Simple,
+    /// COPY FROM STDIN started from Extended Query ('P'/'B'/'D'/'E' + 'S'/'H').
+    /// After CopyDone/CopyFail, PostgreSQL buffers CommandComplete/Error until the client sends Sync/Flush.
+    Extended,
+}
+
 /// Represents a connection to a PostgreSQL server (backend).
 ///
 /// This structure maintains the state of a single connection to a PostgreSQL database server,
@@ -68,9 +81,22 @@ pub struct Server {
     /// Set to false when ReadyForQuery message is received.
     pub(crate) data_available: bool,
 
-    /// COPY mode state: true when the server is in COPY IN or COPY OUT mode.
-    /// In this mode, data transfer follows a different protocol.
-    pub(crate) in_copy_mode: bool,
+    /// COPY mode state: None, Simple (Q / COPY OUT), or Extended (extended COPY IN).
+    pub(crate) copy_mode: CopyMode,
+
+    /// True after extended-protocol CopyDone/CopyFail was forwarded to PostgreSQL
+    /// and we are waiting for the client's Sync/Flush to drain CommandComplete/Error + ReadyForQuery.
+    pub(crate) pending_extended_copy_sync: bool,
+
+    /// Mirrors PostgreSQL backend `ignore_till_sync` (postgres.c:4578):
+    /// after ErrorResponse during extended/pipeline execution before Sync,
+    /// PostgreSQL discards all incoming messages until the next Sync ('S').
+    pub(crate) ignore_till_sync: bool,
+
+    /// True when buffered extended-protocol messages were flushed to PostgreSQL
+    /// before Sync/Flush (e.g. pipeline client paused), so the backend may emit
+    /// early ErrorResponse or streamed rows while we await the next client message.
+    pub(crate) has_in_flight_extended: bool,
 
     /// Async mode state: true when using Flush messages instead of Sync.
     /// In async mode, the server doesn't wait for ReadyForQuery after each command.
@@ -385,7 +411,52 @@ impl Server {
     /// In COPY mode, data transfer follows a different protocol than normal queries.
     #[inline(always)]
     pub fn in_copy_mode(&self) -> bool {
-        self.in_copy_mode
+        self.copy_mode != CopyMode::None
+    }
+
+    /// Returns true if the server is in extended-query COPY FROM STDIN mode.
+    #[inline(always)]
+    pub(crate) fn in_extended_copy_mode(&self) -> bool {
+        self.copy_mode == CopyMode::Extended
+    }
+
+    /// Promote active COPY IN mode to extended-query COPY mode.
+    #[inline(always)]
+    pub(crate) fn mark_extended_copy_mode(&mut self) {
+        if self.copy_mode != CopyMode::None {
+            self.copy_mode = CopyMode::Extended;
+        }
+    }
+
+    /// Clear COPY mode after forwarding extended CopyDone/CopyFail.
+    #[inline(always)]
+    pub(crate) fn exit_copy_mode(&mut self) {
+        self.copy_mode = CopyMode::None;
+    }
+
+    /// Returns true when PostgreSQL backend is discarding extended-query messages until Sync.
+    #[inline(always)]
+    pub(crate) fn ignore_till_sync(&self) -> bool {
+        self.ignore_till_sync
+    }
+
+    /// Clear `ignore_till_sync` after ReadyForQuery completes a Sync point.
+    #[inline(always)]
+    pub(crate) fn clear_ignore_till_sync(&mut self) {
+        self.ignore_till_sync = false;
+    }
+
+    /// Drain any currently available complete messages from the backend socket
+    /// without blocking if no bytes are ready (safe for plain TCP, Unix, and TLS).
+    pub(crate) async fn recv_available<C>(
+        &mut self,
+        client_stream: C,
+        client_server_parameters: Option<&mut ServerParameters>,
+    ) -> Result<protocol_io::ServerAvailable, Error>
+    where
+        C: tokio::io::AsyncWrite + std::marker::Unpin,
+    {
+        protocol_io::recv_available(self, client_stream, client_server_parameters).await
     }
 
     /// Returns a string representation of the server address (host:port/database@user).
@@ -406,6 +477,22 @@ impl Server {
             self.mark_bad("returned in copy-mode");
             return Err(Error::ProtocolSyncError(format!(
                 "Protocol synchronization error: Server {} (database: {}, user: {}) was returned to the pool while still in COPY mode. This may indicate a client disconnected during a COPY operation.",
+                self.address.host, self.address.database, self.address.username
+            )));
+        }
+        if self.pending_extended_copy_sync || self.ignore_till_sync || self.has_in_flight_extended {
+            warn!(
+                "[{}@{}] server returned with unsynced extended/pipeline state pid={} (copy_sync={}, ignore_till_sync={}, in_flight={})",
+                self.address.username,
+                self.address.pool_name,
+                self.process_id,
+                self.pending_extended_copy_sync,
+                self.ignore_till_sync,
+                self.has_in_flight_extended
+            );
+            self.mark_bad("returned with unsynced extended/pipeline state");
+            return Err(Error::ProtocolSyncError(format!(
+                "Protocol synchronization error: Server {} (database: {}, user: {}) was returned to the pool with unsynced extended protocol state.",
                 self.address.host, self.address.database, self.address.username
             )));
         }
@@ -499,7 +586,10 @@ impl Server {
             self.cleanup_state.reset();
         }
         self.in_transaction = false;
-        self.in_copy_mode = false;
+        self.copy_mode = CopyMode::None;
+        self.pending_extended_copy_sync = false;
+        self.ignore_till_sync = false;
+        self.has_in_flight_extended = false;
         Ok(())
     }
 
@@ -1096,7 +1186,10 @@ impl Server {
                         process_id,
                         secret_key,
                         in_transaction: false,
-                        in_copy_mode: false,
+                        copy_mode: CopyMode::None,
+                        pending_extended_copy_sync: false,
+                        ignore_till_sync: false,
+                        has_in_flight_extended: false,
                         data_available: false,
                         bad: false,
                         async_mode: false,

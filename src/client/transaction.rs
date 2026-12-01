@@ -22,7 +22,9 @@ use crate::messages::{
     write_all_flush,
 };
 use crate::pool::CANCELED_PIDS;
+use crate::server::protocol_io::ServerAvailable;
 use crate::server::Server;
+use tokio::io::AsyncBufReadExt;
 use crate::utils::buffering_writer::BufferingWriter;
 use crate::utils::debug_messages::{log_client_to_server, log_server_to_client};
 use crate::web::metrics::{POOLER_CHECK_QUERY_BACKEND_TOTAL, POOLER_CHECK_QUERY_CACHE_TOTAL};
@@ -158,6 +160,8 @@ impl Drop for TransactionGuard {
 enum NextClientMessage {
     Message(BytesMut),
     ServerDead,
+    /// Backend has readable bytes during an in-flight extended pipeline (e.g., early ErrorResponse).
+    ServerReadable,
 }
 
 /// Action to take after processing a message in the transaction loop
@@ -240,39 +244,123 @@ where
     ///    against `server_readable()`.  Detects dead servers (e.g.
     ///    `pg_terminate_backend`, `idle_in_transaction_session_timeout`) and
     ///    releases the pool slot early instead of holding it indefinitely.
-    async fn wait_for_next_message(&mut self, server: &Server) -> Result<NextClientMessage, Error> {
-        let mut read_fut = std::pin::pin!(read_message_reuse(
-            &mut self.read,
-            &mut self.read_buf,
-            self.max_memory_usage
-        ));
+    async fn wait_for_next_message(
+        &mut self,
+        server: &mut Server,
+    ) -> Result<NextClientMessage, Error> {
+        // Fast path: if the client already has a message ready (or no extended messages are
+        // pending/in-flight), use the 3-level strategy with zero extra syscalls on hot path.
+        if !server.has_in_flight_extended {
+            let has_buffered_extended =
+                !self.buffer.is_empty() && !server.in_copy_mode() && !server.ignore_till_sync();
 
-        let instant = poll_fn(|cx| match read_fut.as_mut().poll(cx) {
-            Poll::Ready(result) => Poll::Ready(Some(result)),
-            Poll::Pending => Poll::Ready(None),
-        })
-        .await;
+            if !has_buffered_extended {
+                let mut read_fut = std::pin::pin!(read_message_reuse(
+                    &mut self.read,
+                    &mut self.read_buf,
+                    self.max_memory_usage
+                ));
 
-        if let Some(result) = instant {
-            return result.map(NextClientMessage::Message);
-        }
+                let instant = poll_fn(|cx| match read_fut.as_mut().poll(cx) {
+                    Poll::Ready(result) => Poll::Ready(Some(result)),
+                    Poll::Pending => Poll::Ready(None),
+                })
+                .await;
 
-        if let Ok(result) = tokio::time::timeout(Duration::from_millis(100), &mut read_fut).await {
-            return result.map(NextClientMessage::Message);
-        }
-
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut read_fut => {
+                if let Some(result) = instant {
                     return result.map(NextClientMessage::Message);
                 }
-                _ = server.server_readable() => {
-                    if server.check_server_alive() {
-                        continue;
-                    }
-                    return Ok(NextClientMessage::ServerDead);
+
+                if let Ok(result) =
+                    tokio::time::timeout(Duration::from_millis(100), &mut read_fut).await
+                {
+                    return result.map(NextClientMessage::Message);
                 }
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut read_fut => {
+                            return result.map(NextClientMessage::Message);
+                        }
+                        _ = server.server_readable() => {
+                            if server.check_server_alive() {
+                                continue;
+                            }
+                            return Ok(NextClientMessage::ServerDead);
+                        }
+                    }
+                }
+            }
+
+            // Buffered extended-protocol messages exist without Sync/Flush yet.
+            // Use cancel-safe `fill_buf()` with a short coalesce window (2 ms) so
+            // multi-packet Sync batches still coalesce while pipeline clients that
+            // pause without Flush/Sync get immediate backend execution and early
+            // ErrorResponse delivery (matching PostgreSQL elog.c:pq_flush()).
+            if !self.read.buffer().is_empty() {
+                return read_message_reuse(&mut self.read, &mut self.read_buf, self.max_memory_usage)
+                    .await
+                    .map(NextClientMessage::Message);
+            }
+
+            match tokio::time::timeout(Duration::from_millis(2), self.read.fill_buf()).await {
+                Ok(Ok(_)) => {
+                    return read_message_reuse(
+                        &mut self.read,
+                        &mut self.read_buf,
+                        self.max_memory_usage,
+                    )
+                    .await
+                    .map(NextClientMessage::Message);
+                }
+                Ok(Err(err)) => {
+                    return Err(Error::SocketError(format!(
+                        "Error reading from client socket: {err:?}"
+                    )));
+                }
+                Err(_) => {
+                    // Client paused with buffered extended messages: flush them to PG
+                    // now so the backend can start executing and emit any early ErrorResponse.
+                    if !self.buffer.is_empty() {
+                        server
+                            .send_and_flush_timeout(&self.buffer, Duration::from_secs(5))
+                            .await?;
+                        log_client_to_server(&self.addr_str, server.get_process_id(), &self.buffer);
+                        self.buffer.clear();
+                        server.has_in_flight_extended = true;
+                    }
+                }
+            }
+        }
+
+        // In-flight extended pipeline mode: race cancel-safe `self.read.fill_buf()` against
+        // `server.server_readable()` so zero client bytes are ever dropped if the server
+        // wakes up simultaneously with a partial client frame.
+        if !self.read.buffer().is_empty() {
+            return read_message_reuse(&mut self.read, &mut self.read_buf, self.max_memory_usage)
+                .await
+                .map(NextClientMessage::Message);
+        }
+
+        tokio::select! {
+            biased;
+            fill_res = self.read.fill_buf() => {
+                match fill_res {
+                    Ok(_) => read_message_reuse(
+                        &mut self.read,
+                        &mut self.read_buf,
+                        self.max_memory_usage,
+                    )
+                    .await
+                    .map(NextClientMessage::Message),
+                    Err(err) => Err(Error::SocketError(format!(
+                        "Error reading from client socket: {err:?}"
+                    ))),
+                }
+            }
+            _ = server.server_readable() => {
+                Ok(NextClientMessage::ServerReadable)
             }
         }
     }
@@ -550,44 +638,63 @@ where
                 server.get_process_id()
             );
 
-            // Calculate expected responses from batch operations BEFORE any clearing
-            let mut expected: u32 = 0;
-            for op in &self.prepared.batch_operations {
-                match op {
-                    BatchOperation::ParseSent { .. } => expected += 1, // ParseComplete
-                    BatchOperation::Bind { .. } => expected += 1,      // BindComplete
-                    BatchOperation::Describe { .. } => expected += 2,  // ParamDesc + RowDesc/NoData
-                    BatchOperation::DescribePortal => expected += 1,   // RowDesc/NoData
-                    BatchOperation::Execute => expected += 1, // CommandComplete/EmptyQuery/Suspended
-                    BatchOperation::Close => expected += 1,   // CloseComplete
-                    BatchOperation::ParseSkipped { .. } => {} // No server response expected
+            // If PostgreSQL is currently in `ignore_till_sync` after an earlier
+            // extended-protocol ErrorResponse (postgres.c:4578), it will discard all
+            // buffered messages and this Flush without sending any bytes back.
+            // Forward the buffer (keeping wire fidelity) and return immediately
+            // without waiting in server.recv() or emitting synthetic ParseComplete.
+            if server.ignore_till_sync() {
+                if let Err(err) = server
+                    .send_and_flush_timeout(&self.buffer, Duration::from_secs(5))
+                    .await
+                {
+                    if matches!(err, Error::FlushTimeout) {
+                        let _ = error_response_terminal(
+                            &mut self.write,
+                            "pooler is shut down now (flush timeout: server did not accept data within the timeout period)",
+                            "58006",
+                        )
+                        .await;
+                    }
+                    return Err(err);
                 }
+                log_client_to_server(&self.addr_str, server.get_process_id(), &self.buffer);
+                server.set_expected_responses(0);
+                self.buffer.clear();
+                self.prepared.reset_batch();
+                return Ok(TransactionAction::Continue);
             }
+
+            // Calculate remaining expected responses from batch operations starting at DFA cursor.
+            let expected = self.prepared.remaining_expected_responses();
             server.set_expected_responses(expected);
             debug!(
                 "[{}@{} #c{}] flush: expecting {} responses from server",
                 self.username, self.pool_name, self.connection_id, expected
             );
 
-            // If there are skipped Parse operations, send synthetic ParseComplete to client
-            // BEFORE waiting for server response. This is necessary because:
-            // 1. Parse was skipped (statement already cached), so server didn't receive it
-            // 2. Flush was sent to server, but server has nothing to flush
-            // 3. Server won't respond, causing a hang
-            // By sending synthetic ParseComplete here, we satisfy client's expectation
-            if !self.prepared.skipped_parses.is_empty() {
-                let count = self.prepared.skipped_parses.len();
-                debug!(
-                    "[{}@{} #c{}] flush: injecting {} synthetic ParseComplete for cached Parse",
-                    self.username, self.pool_name, self.connection_id, count
-                );
-                let mut synthetic_response = BytesMut::with_capacity(count * 5);
-                for _ in 0..count {
-                    synthetic_response.extend_from_slice(&PARSE_COMPLETE_MSG);
+            // Only emit synthetic ParseComplete immediately when the remaining batch
+            // consists exclusively of ParseSkipped (expected == 0, so the server has
+            // nothing to flush). When any real server operation is in the batch,
+            // `process_batch_responses()` interleaves synthetic ParseComplete in exact
+            // batch order after server responses arrive.
+            if !self.prepared.skipped_parses.is_empty()
+                && expected == 0
+                && self.prepared.remaining_ops_all_parse_skipped()
+            {
+                let count = self.prepared.remaining_skipped_parse_count();
+                if count > 0 {
+                    debug!(
+                        "[{}@{} #c{}] flush: injecting {} synthetic ParseComplete for cached-only Parse batch",
+                        self.username, self.pool_name, self.connection_id, count
+                    );
+                    let mut synthetic_response = BytesMut::with_capacity(count * 5);
+                    for _ in 0..count {
+                        synthetic_response.extend_from_slice(&PARSE_COMPLETE_MSG);
+                    }
+                    write_all_flush(&mut self.write, &synthetic_response).await?;
                 }
-                write_all_flush(&mut self.write, &synthetic_response).await?;
-                self.prepared.skipped_parses.clear();
-                self.prepared.batch_operations.clear();
+                self.prepared.reset_batch();
             }
         } else {
             // For Sync, exit async mode
@@ -597,10 +704,30 @@ where
 
         self.execute_server_roundtrip(None, server).await?;
 
-        // Batch is complete — send deferred eviction Close messages.
-        // These statements were evicted from the LRU during this batch but
-        // kept alive on PostgreSQL so that Binds in the buffer could succeed.
-        server.send_deferred_eviction_closes().await?;
+        // Extended query COPY FROM STDIN entered COPY IN mode (`CopyInResponse` 'G').
+        // PostgreSQL silently consumed the trailing Sync/Flush (copyfromparse.c:327)
+        // and now awaits CopyData + CopyDone/CopyFail + Sync from the client.
+        // Do NOT send deferred eviction Closes here — Close ('C') is illegal during COPY IN.
+        if server.in_copy_mode() {
+            server.mark_extended_copy_mode();
+            server.has_pending_cache_entries = false;
+            self.buffer.clear();
+            self.prepared.reset_batch();
+            return Ok(TransactionAction::Continue);
+        }
+
+        server.pending_extended_copy_sync = false;
+        server.has_in_flight_extended = false;
+        if code == 'S' {
+            server.clear_ignore_till_sync();
+        }
+
+        // Batch is complete — send deferred eviction Close messages only when the
+        // backend is NOT in `ignore_till_sync` (sending Close+Sync during an aborted
+        // pipeline would prematurely clear PostgreSQL's ignore_till_sync state).
+        if !server.ignore_till_sync() {
+            server.send_deferred_eviction_closes().await?;
+        }
 
         // Buffer was flushed to PostgreSQL — all deferred Parse messages
         // have reached the server. Clear the pending flag so checkin_cleanup
@@ -659,6 +786,7 @@ where
         server: &mut Server,
     ) -> Result<TransactionAction, Error> {
         self.ensure_copy_mode(server)?;
+        let is_extended_copy = server.in_extended_copy_mode();
         // We may already have some copy data in the buffer, add this message to buffer
         self.buffer.put(&message[..]);
 
@@ -666,6 +794,18 @@ where
 
         // Clear the buffer
         self.buffer.clear();
+
+        if is_extended_copy {
+            // Extended query COPY FROM STDIN (postgres.c / libpq fe-exec.c:2801):
+            // PostgreSQL buffers CommandComplete (or ErrorResponse on CopyFail)
+            // and waits for the client's Sync ('S') or Flush ('H') before emitting
+            // ReadyForQuery and flushing its output buffer. Return to the transaction
+            // loop so the client's Sync/Flush is read and forwarded next.
+            server.exit_copy_mode();
+            server.pending_extended_copy_sync = true;
+            self.prepared.batch_operations.push(BatchOperation::Execute);
+            return Ok(TransactionAction::Continue);
+        }
 
         let response = server
             .recv(&mut self.write, Some(&mut self.server_parameters))
@@ -1117,6 +1257,66 @@ where
                             self.stats.active_read();
                             match self.wait_for_next_message(server).await {
                                 Ok(NextClientMessage::Message(msg)) => msg,
+                                Ok(NextClientMessage::ServerReadable) => {
+                                    match server
+                                        .recv_available(
+                                            &mut self.write,
+                                            Some(&mut self.server_parameters),
+                                        )
+                                        .await
+                                    {
+                                        Ok(ServerAvailable::WouldBlock) => continue,
+                                        Ok(ServerAvailable::Closed) => {
+                                            warn!(
+                                                "[{}@{} #c{}] server died while pipelining pid={}",
+                                                self.username,
+                                                self.pool_name,
+                                                self.connection_id,
+                                                server.get_process_id()
+                                            );
+                                            server.mark_bad(
+                                                "server closed while client had in-flight pipeline",
+                                            );
+                                            let _ = error_response(
+                                                &mut self.write,
+                                                "server closed the connection unexpectedly while client was idle in transaction",
+                                                "08006",
+                                            )
+                                            .await;
+                                            self.stats.disconnect();
+                                            self.connected_to_server = false;
+                                            self.release();
+                                            return Ok(());
+                                        }
+                                        Ok(ServerAvailable::Messages(mut response)) => {
+                                            if !self.prepared.batch_operations.is_empty() {
+                                                response =
+                                                    self.process_batch_responses(response, false);
+                                            }
+                                            if server.in_copy_mode() {
+                                                server.mark_extended_copy_mode();
+                                            }
+                                            log_server_to_client(
+                                                &self.addr_str,
+                                                server.get_process_id(),
+                                                &response,
+                                            );
+                                            self.stats.active_write();
+                                            write_all_flush(&mut self.write, &response).await?;
+                                            self.stats.active_idle();
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            self.stats.disconnect();
+                                            self.connected_to_server = false;
+                                            server.mark_bad(&format!(
+                                                "server recv_available failed: {err}"
+                                            ));
+                                            self.release();
+                                            return self.process_error(err).await;
+                                        }
+                                    }
+                                }
                                 Ok(NextClientMessage::ServerDead) => {
                                     warn!(
                                         "[{}@{} #c{}] server died while idle in transaction pid={}",
@@ -1217,15 +1417,17 @@ where
                         // Execute a prepared statement prepared in `P` and bound in `B`.
                         'E' => {
                             self.buffer.put(&message[..]);
-                            // Track Execute for correct ParseComplete insertion position
-                            self.prepared.batch_operations.push(BatchOperation::Execute);
+                            if !server.ignore_till_sync() {
+                                // Track Execute for correct ParseComplete insertion position
+                                self.prepared.batch_operations.push(BatchOperation::Execute);
+                            }
                             TransactionAction::Continue
                         }
 
                         // Close
                         // Close the prepared statement.
                         'C' => {
-                            self.process_close_immediate(message)?;
+                            self.process_close_immediate(message, server)?;
                             TransactionAction::Continue
                         }
 
@@ -1367,13 +1569,11 @@ where
                 }
             };
 
-            // Insert pending ParseComplete messages based on batch_operations order
-            // This ensures ParseComplete messages are inserted in the correct position
-            // relative to other responses (ParameterDescription, BindComplete, etc.)
-            if !self.prepared.batch_operations.is_empty()
-                && !self.prepared.skipped_parses.is_empty()
-            {
-                response = self.reorder_parse_complete_responses(response);
+            // Advance batch DFA cursor and insert synthetic ParseComplete messages
+            // in exact batch_operations order (including trailing ParseSkipped on Flush).
+            if !self.prepared.batch_operations.is_empty() {
+                let is_final_chunk = !server.is_data_available();
+                response = self.process_batch_responses(response, is_final_chunk);
             }
 
             // Insert pending CloseComplete messages after last CloseComplete from server

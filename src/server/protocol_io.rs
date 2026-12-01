@@ -6,11 +6,15 @@
 //! - Handling large messages and COPY protocol
 //! - Managing server state based on protocol messages
 
+use std::future::poll_fn;
 use std::mem;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use bytes::{Buf, BufMut, BytesMut};
 use log::{error, info, warn};
+use tokio::io::AsyncBufRead;
 
 /// Replace newlines and carriage returns to keep log lines single-line.
 fn sanitize_for_log(s: &str) -> String {
@@ -33,7 +37,17 @@ use crate::messages::{
 };
 
 use super::parameters::ServerParameters;
-use super::server_backend::Server;
+use super::server_backend::{CopyMode, Server};
+
+/// Outcome of a non-blocking drain of currently available backend messages.
+pub(crate) enum ServerAvailable {
+    /// Socket readiness was spurious (no bytes currently available).
+    WouldBlock,
+    /// Backend closed the connection (EOF).
+    Closed,
+    /// One or more complete PostgreSQL backend messages were received.
+    Messages(BytesMut),
+}
 
 // PostgreSQL CommandComplete message payloads for tracking session state changes.
 //
@@ -350,8 +364,12 @@ fn handle_ready_for_query(server: &mut Server, message: &mut BytesMut) -> Result
         }
     };
 
-    // No more data available from the server after ReadyForQuery
+    // No more data available from the server after ReadyForQuery; Sync point clears
+    // pipeline abort/in-flight/copy-sync tracking.
     server.data_available = false;
+    server.ignore_till_sync = false;
+    server.has_in_flight_extended = false;
+    server.pending_extended_copy_sync = false;
     Ok(())
 }
 
@@ -363,7 +381,7 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
             "[{}@{}] server error pid={}: severity={}, code={}, message=\"{}\", in_transaction={}, in_copy={}",
             server.address.username, server.address.pool_name, server.get_process_id(),
             msg.severity, msg.code, sanitize_for_log(&msg.message),
-            server.in_transaction, server.in_copy_mode,
+            server.in_transaction, server.in_copy_mode(),
         );
         if let Some(ref hint) = msg.hint {
             details.push_str(&format!(", hint=\"{}\"", sanitize_for_log(hint)));
@@ -394,8 +412,8 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
     }
 
     // Exit COPY mode on error
-    if server.in_copy_mode {
-        server.in_copy_mode = false;
+    if server.in_copy_mode() {
+        server.copy_mode = CopyMode::None;
     }
 
     // Reset prepared statements cache on error
@@ -415,8 +433,10 @@ fn handle_error_response(server: &mut Server, message: &mut BytesMut) {
         server.has_pending_cache_entries = false;
     }
 
-    // Handle async mode errors
-    if server.is_async() {
+    // Handle async/pipeline mode errors: PostgreSQL sets `ignore_till_sync = true`
+    // (postgres.c:4578) and discards all subsequent extended messages until Sync.
+    if server.is_async() || server.has_in_flight_extended {
+        server.ignore_till_sync = true;
         server.data_available = false;
         server.cleanup_state.needs_cleanup();
         if !server.session_mode {
@@ -505,8 +525,8 @@ fn drop_prepared_statement_cache_on_reset(server: &mut Server, reason: &'static 
 /// the client has already cleaned up.
 fn handle_command_complete(server: &mut Server, message: &BytesMut) {
     // Exit COPY mode if we were in it
-    if server.in_copy_mode {
-        server.in_copy_mode = false;
+    if server.in_copy_mode() {
+        server.copy_mode = CopyMode::None;
     }
 
     match classify_command_complete(&message[..]) {
@@ -718,175 +738,306 @@ where
         let code = message.get_u8() as char;
         let _len = message.get_i32();
 
-        match code {
-            // ReadyForQuery - server is ready for a new query
-            'Z' => {
-                handle_ready_for_query(server, &mut message)?;
-                break;
-            }
-
-            // ErrorResponse - server encountered an error
-            'E' => {
-                handle_error_response(server, &mut message);
-                // In async mode, error aborts remaining operations in pipeline
-                if server.is_async() {
-                    server.reset_expected_responses();
-                }
-            }
-
-            // CommandComplete - command executed successfully
-            'C' => {
-                handle_command_complete(server, &message);
-                // In async mode, this ends an Execute operation
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // ParameterStatus - server parameter changed
-            'S' => {
-                handle_parameter_status(server, &mut message, &mut client_server_parameters);
-            }
-
-            // DataRow
-            'D' => {
-                // More data is available after this message, this is not the end of the reply.
-                server.data_available = true;
-
-                // Don't flush yet, the more we buffer, the faster this goes...up to a limit.
-                if server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
-                    break;
-                }
-            }
-
-            // CopyInResponse: copy is starting from client to server.
-            'G' => {
-                server.in_copy_mode = true;
-                break;
-            }
-
-            // CopyOutResponse: copy is starting from the server to the client.
-            'H' => {
-                server.in_copy_mode = true;
-                server.data_available = true;
-                break;
-            }
-
-            // CopyData
-            'd' => {
-                // Don't flush yet, buffer until we reach limit
-                if server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
-                    break;
-                }
-            }
-
-            // CopyDone
-            // Buffer until ReadyForQuery shows up, so don't exit the loop yet.
-            'c' => (),
-
-            // ParseComplete
-            // Response to Parse message in extended query protocol.
-            // Confirms the head of `registering_prepared_statement` was
-            // accepted by PostgreSQL: drop it from the pending list so a
-            // later ErrorResponse only rolls back the still-unconfirmed
-            // names. Without this pop, an error on Parse #N rolled back
-            // every Parse in the batch — even the ones PG had already
-            // ParseComplete'd — which Java pgjdbc surfaced as
-            // "Connection reset by peer" on its eighth pipelined batch.
-            '1' => {
-                let _ = server.registering_prepared_statement.pop_front();
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // BindComplete
-            // Response to Bind message in extended query protocol
-            '2' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // CloseComplete
-            // Response to Close message in extended query protocol
-            '3' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // ParameterDescription
-            // Response to Describe message for a statement
-            't' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // PortalSuspended
-            // Indicates that Execute completed but portal still has rows
-            's' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // NoData
-            // Response to Describe when statement/portal produces no rows
-            // https://www.postgresql.org/docs/current/protocol-flow.html
-            'n' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // FunctionCallResponse
-            // Response to FunctionCall (F). The message body is opaque binary
-            // function output and transaction state is reported by the later
-            // ReadyForQuery message.
-            'V' => {}
-
-            // RowDescription
-            // Response to Describe for a portal (or statement if it returns rows)
-            'T' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // EmptyQueryResponse
-            // Response to Execute with an empty query string
-            'I' => {
-                if server.is_async() {
-                    server.decrement_expected();
-                }
-            }
-
-            // Anything else, e.g. notices, etc.
-            // Keep buffering until ReadyForQuery shows up.
-            _ => (),
-        };
+        if apply_backend_message(server, code, &mut message, &mut client_server_parameters)? {
+            break;
+        }
     }
 
+    Ok(take_server_buffer(server))
+}
+
+/// Apply state transitions for a single decoded backend message.
+/// Returns `Ok(true)` when the caller's recv loop should stop and flush the accumulated buffer.
+fn apply_backend_message(
+    server: &mut Server,
+    code: char,
+    message: &mut BytesMut,
+    client_server_parameters: &mut Option<&mut ServerParameters>,
+) -> Result<bool, Error> {
+    match code {
+        // ReadyForQuery - server is ready for a new query
+        'Z' => {
+            handle_ready_for_query(server, message)?;
+            return Ok(true);
+        }
+
+        // ErrorResponse - server encountered an error
+        'E' => {
+            handle_error_response(server, message);
+            // In async mode, error aborts remaining operations in pipeline
+            if server.is_async() {
+                server.reset_expected_responses();
+            }
+        }
+
+        // CommandComplete - command executed successfully
+        'C' => {
+            handle_command_complete(server, message);
+            // In async mode, this ends an Execute operation
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // ParameterStatus - server parameter changed
+        'S' => {
+            handle_parameter_status(server, message, client_server_parameters);
+        }
+
+        // DataRow
+        'D' => {
+            // More data is available after this message, this is not the end of the reply.
+            server.data_available = true;
+
+            // Don't flush yet, the more we buffer, the faster this goes...up to a limit.
+            if server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
+                return Ok(true);
+            }
+        }
+
+        // CopyInResponse: copy is starting from client to server.
+        'G' => {
+            server.copy_mode = CopyMode::Simple;
+            server.data_available = false;
+            if server.is_async() {
+                server.reset_expected_responses();
+            }
+            return Ok(true);
+        }
+
+        // CopyOutResponse: copy is starting from the server to the client.
+        'H' => {
+            server.copy_mode = CopyMode::Simple;
+            server.data_available = true;
+            return Ok(true);
+        }
+
+        // CopyData
+        'd' => {
+            // Don't flush yet, buffer until we reach limit
+            if server.buffer.len() >= BUFFER_FLUSH_THRESHOLD {
+                return Ok(true);
+            }
+        }
+
+        // CopyDone
+        // Buffer until ReadyForQuery shows up, so don't exit the loop yet.
+        'c' => (),
+
+        // ParseComplete
+        // Response to Parse message in extended query protocol.
+        // Confirms the head of `registering_prepared_statement` was
+        // accepted by PostgreSQL: drop it from the pending list so a
+        // later ErrorResponse only rolls back the still-unconfirmed
+        // names. Without this pop, an error on Parse #N rolled back
+        // every Parse in the batch — even the ones PG had already
+        // ParseComplete'd — which Java pgjdbc surfaced as
+        // "Connection reset by peer" on its eighth pipelined batch.
+        '1' => {
+            let _ = server.registering_prepared_statement.pop_front();
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // BindComplete
+        // Response to Bind message in extended query protocol
+        '2' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // CloseComplete
+        // Response to Close message in extended query protocol
+        '3' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // ParameterDescription
+        // Response to Describe message for a statement
+        't' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // PortalSuspended
+        // Indicates that Execute completed but portal still has rows
+        's' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // NoData
+        // Response to Describe when statement/portal produces no rows
+        // https://www.postgresql.org/docs/current/protocol-flow.html
+        'n' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // FunctionCallResponse
+        // Response to FunctionCall (F). The message body is opaque binary
+        // function output and transaction state is reported by the later
+        // ReadyForQuery message.
+        'V' => {}
+
+        // RowDescription
+        // Response to Describe for a portal (or statement if it returns rows)
+        'T' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // EmptyQueryResponse
+        // Response to Execute with an empty query string
+        'I' => {
+            if server.is_async() {
+                server.decrement_expected();
+            }
+        }
+
+        // Anything else, e.g. notices, etc.
+        // Keep buffering until ReadyForQuery shows up.
+        _ => (),
+    }
+
+    Ok(false)
+}
+
+fn take_server_buffer(server: &mut Server) -> BytesMut {
     let bytes = server.buffer.clone();
-
-    // Keep track of how much data we got from the server for stats.
     server.stats.data_received(bytes.len());
-
-    // Clear the buffer for next query.
     if server.buffer.len() > BUFFER_FLUSH_THRESHOLD {
         server.buffer = BytesMut::with_capacity(BUFFER_FLUSH_THRESHOLD);
     } else {
-        // Clear the buffer for next query.
         server.buffer.clear();
     }
-
-    // Successfully received data from server
     server.last_activity = SystemTime::now();
+    bytes
+}
 
-    // Pass the data back to the client.
-    Ok(bytes)
+/// Non-blockingly check whether the backend has sent messages (for example an early
+/// `ErrorResponse` flushed via `elog.c:pq_flush()` during pipelining) and drain all
+/// currently buffered complete frames without waiting for `ReadyForQuery`.
+///
+/// Uses `AsyncBufRead::poll_fill_buf` so spurious readiness notifications consume zero
+/// bytes and TLS streams are never corrupted.
+pub(crate) async fn recv_available<C>(
+    server: &mut Server,
+    mut client_stream: C,
+    mut client_server_parameters: Option<&mut ServerParameters>,
+) -> Result<ServerAvailable, Error>
+where
+    C: tokio::io::AsyncWrite + std::marker::Unpin,
+{
+    let initial_status = poll_fn(|cx| match Pin::new(&mut server.stream).poll_fill_buf(cx) {
+        Poll::Pending => Poll::Ready(Ok(None)),
+        Poll::Ready(Ok(buf)) => Poll::Ready(Ok(Some(buf.len()))),
+        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+    })
+    .await;
+
+    match initial_status {
+        Ok(None) => return Ok(ServerAvailable::WouldBlock),
+        Ok(Some(0)) => return Ok(ServerAvailable::Closed),
+        Ok(Some(_)) => {}
+        Err(err) => {
+            server.mark_bad(&format!("server read error while pipelining: {err}"));
+            return Err(Error::SocketError(format!(
+                "Error probing server stream: {err:?}"
+            )));
+        }
+    }
+
+    loop {
+        server.stats.wait_reading();
+        let (code_u8, message_len) = read_message_header(&mut server.stream).await?;
+
+        if server.max_message_size > 0
+            && message_len > server.max_message_size
+            && matches!(code_u8 as char, 'D' | 'd' | 'V')
+        {
+            if !server.buffer.is_empty() {
+                server.pending_large_message = Some((code_u8, message_len));
+                server.data_available = true;
+                return Ok(ServerAvailable::Messages(take_server_buffer(server)));
+            }
+            let chunk = match code_u8 as char {
+                'D' => handle_large_data_row(server, &mut client_stream, code_u8, message_len).await?,
+                'd' => handle_large_copy_data(server, &mut client_stream, code_u8, message_len).await?,
+                'V' => {
+                    handle_large_function_call_response(
+                        server,
+                        &mut client_stream,
+                        code_u8,
+                        message_len,
+                    )
+                    .await?
+                }
+                _ => unreachable!(),
+            };
+            return Ok(ServerAvailable::Messages(chunk));
+        }
+
+        if message_len > MAX_MESSAGE_SIZE {
+            server.mark_bad(
+                format!(
+                    "Message size limit exceeded: {message_len} bytes (max: {MAX_MESSAGE_SIZE} bytes)"
+                )
+                .as_str(),
+            );
+            return Err(MaxMessageSize);
+        }
+
+        let mut message = match read_message_body_reuse(
+            &mut server.stream,
+            &mut server.read_buf,
+            code_u8,
+            message_len,
+        )
+        .await
+        {
+            Ok(message) => {
+                server.stats.wait_idle();
+                message
+            }
+            Err(err) => {
+                server.mark_bad(&format!("Failed to read message data: {err}"));
+                return Err(err);
+            }
+        };
+
+        server.buffer.put(&message[..]);
+        let code = message.get_u8() as char;
+        let _len = message.get_i32();
+
+        let should_stop =
+            apply_backend_message(server, code, &mut message, &mut client_server_parameters)?;
+        let more_bytes_ready = if should_stop
+            || code == 'E'
+            || server.buffer.len() >= BUFFER_FLUSH_THRESHOLD
+        {
+            false
+        } else {
+            poll_fn(|cx| match Pin::new(&mut server.stream).poll_fill_buf(cx) {
+                Poll::Ready(Ok(buf)) => Poll::Ready(!buf.is_empty()),
+                Poll::Pending | Poll::Ready(Err(_)) => Poll::Ready(false),
+            })
+            .await
+        };
+        if !more_bytes_ready {
+            break;
+        }
+    }
+
+    Ok(ServerAvailable::Messages(take_server_buffer(server)))
 }
 
 #[cfg(test)]

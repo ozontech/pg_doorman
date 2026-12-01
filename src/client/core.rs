@@ -306,30 +306,6 @@ pub struct SkippedParse {
     pub has_bind: bool,
 }
 
-/// Tracks response message counts across multiple chunks.
-/// Replaces HashMap<char, usize> with fixed fields for better performance.
-#[derive(Debug, Clone, Default)]
-pub struct ResponseCounts {
-    /// Count of BindComplete ('2') messages
-    pub bind_complete: usize,
-    /// Count of ParameterDescription ('t') messages
-    pub param_desc: usize,
-    /// Count of Execute (tracked via CommandComplete 'C') messages
-    pub execute: usize,
-    /// Count of CloseComplete ('3') messages
-    pub close_complete: usize,
-}
-
-impl ResponseCounts {
-    #[inline(always)]
-    pub fn clear(&mut self) {
-        self.bind_complete = 0;
-        self.param_desc = 0;
-        self.execute = 0;
-        self.close_complete = 0;
-    }
-}
-
 /// Tracks operations in a batch to determine correct ParseComplete insertion order
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -406,9 +382,16 @@ pub struct PreparedStatementState {
     /// Used to determine if skipped Parse should insert ParseComplete at beginning or before BindComplete.
     pub parses_sent_in_batch: u32,
 
-    /// Tracks how many BindComplete/ParameterDescription messages have been processed
-    /// across multiple response chunks. Used for correct ParseComplete insertion.
-    pub processed_response_counts: ResponseCounts,
+    /// DFA cursor into `batch_operations` tracking which backend response is expected next.
+    pub batch_op_cursor: usize,
+
+    /// True after ParameterDescription ('t') has been received for a statement Describe
+    /// while awaiting the matching RowDescription ('T') or NoData ('n').
+    pub describe_got_param_desc: bool,
+
+    /// True after ErrorResponse ('E') aborted the current batch until ReadyForQuery ('Z').
+    /// Prevents emitting synthetic ParseComplete for skipped parses that follow the error.
+    pub batch_aborted: bool,
 
     /// Counter for pending CloseComplete messages to send before ReadyForQuery
     pub pending_close_complete: u32,
@@ -434,19 +417,74 @@ impl PreparedStatementState {
             skipped_parses: Vec::new(),
             batch_operations: Vec::new(),
             parses_sent_in_batch: 0,
-            processed_response_counts: ResponseCounts::default(),
+            batch_op_cursor: 0,
+            describe_got_param_desc: false,
+            batch_aborted: false,
             pending_close_complete: 0,
             anonymous_evictions: 0,
         }
     }
 
-    /// Reset batch state after Sync
+    /// Reset batch state after Sync/Flush completion
     #[inline(always)]
     pub fn reset_batch(&mut self) {
         self.parses_sent_in_batch = 0;
         self.skipped_parses.clear();
         self.batch_operations.clear();
-        self.processed_response_counts.clear();
+        self.batch_op_cursor = 0;
+        self.describe_got_param_desc = false;
+        self.batch_aborted = false;
+    }
+
+    /// Compute the exact number of remaining server response messages expected for
+    /// operations starting at `batch_op_cursor`.
+    pub fn remaining_expected_responses(&self) -> u32 {
+        let mut expected: u32 = 0;
+        for (i, op) in self
+            .batch_operations
+            .iter()
+            .enumerate()
+            .skip(self.batch_op_cursor)
+        {
+            match op {
+                BatchOperation::ParseSent { .. } => expected += 1,
+                BatchOperation::Bind { .. } => expected += 1,
+                BatchOperation::Describe { .. } => {
+                    expected += if i == self.batch_op_cursor && self.describe_got_param_desc {
+                        1
+                    } else {
+                        2
+                    };
+                }
+                BatchOperation::DescribePortal => expected += 1,
+                BatchOperation::Execute => expected += 1,
+                BatchOperation::Close => expected += 1,
+                BatchOperation::ParseSkipped { .. } => {}
+            }
+        }
+        expected
+    }
+
+    /// Returns true when the remaining batch operations (from `batch_op_cursor`)
+    /// are empty or consist exclusively of `ParseSkipped`.
+    #[inline]
+    pub fn remaining_ops_all_parse_skipped(&self) -> bool {
+        self.batch_operations
+            .get(self.batch_op_cursor..)
+            .unwrap_or(&[])
+            .iter()
+            .all(|op| matches!(op, BatchOperation::ParseSkipped { .. }))
+    }
+
+    /// Count remaining `ParseSkipped` operations from `batch_op_cursor`.
+    #[inline]
+    pub fn remaining_skipped_parse_count(&self) -> usize {
+        self.batch_operations
+            .get(self.batch_op_cursor..)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|op| matches!(op, BatchOperation::ParseSkipped { .. }))
+            .count()
     }
 
     /// Returns the number of Named entries in the cache.
