@@ -97,9 +97,7 @@ impl ClientDispatcher {
     }
 }
 
-fn client_runtime(config: &General) -> Result<tokio::runtime::Runtime, std::io::Error> {
-    let mut builder = Builder::new_current_thread();
-    builder.enable_all();
+pub(crate) fn configure_runtime_options(builder: &mut Builder, config: &General) {
     if let Some(interval) = config.tokio_global_queue_interval {
         builder.global_queue_interval(interval);
     }
@@ -112,6 +110,12 @@ fn client_runtime(config: &General) -> Result<tokio::runtime::Runtime, std::io::
     if let Some(max_threads) = config.max_blocking_threads {
         builder.max_blocking_threads(max_threads);
     }
+}
+
+fn client_runtime(config: &General) -> Result<tokio::runtime::Runtime, std::io::Error> {
+    let mut builder = Builder::new_current_thread();
+    builder.enable_all();
+    configure_runtime_options(&mut builder, config);
     builder.build()
 }
 

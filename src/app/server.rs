@@ -15,7 +15,7 @@ use tokio::signal::windows as win_signal;
 use tokio::{runtime::Builder, sync::mpsc};
 
 use crate::app::args::Args;
-use crate::app::client_workers::{ClientConnection, ClientDispatcher};
+use crate::app::client_workers::{configure_runtime_options, ClientConnection, ClientDispatcher};
 use crate::config::{get_config, reload_config, Config};
 use crate::daemon;
 use crate::messages::{configure_tcp_socket, configure_unix_socket};
@@ -297,20 +297,7 @@ pub fn run_server(args: Args, config: Config) -> Result<(), Box<dyn std::error::
         .enable_all()
         .thread_name("worker-pg-doorman");
 
-    // Apply optional tokio runtime parameters only if explicitly configured.
-    // Modern tokio versions handle defaults well, so these are optional.
-    if let Some(interval) = config.general.tokio_global_queue_interval {
-        runtime_builder.global_queue_interval(interval);
-    }
-    if let Some(interval) = config.general.tokio_event_interval {
-        runtime_builder.event_interval(interval);
-    }
-    if let Some(ref stack_size) = config.general.worker_stack_size {
-        runtime_builder.thread_stack_size(stack_size.as_usize());
-    }
-    if let Some(max_threads) = config.general.max_blocking_threads {
-        runtime_builder.max_blocking_threads(max_threads);
-    }
+    configure_runtime_options(&mut runtime_builder, &config.general);
 
     let client_dispatcher = if config.general.thread_per_core {
         Some(ClientDispatcher::new(&config.general)?)
@@ -898,7 +885,7 @@ pub fn run_server(args: Args, config: Config) -> Result<(), Box<dyn std::error::
                             CURRENT_CLIENT_COUNT.fetch_add(-1, Ordering::SeqCst);
                             return;
                         }
-                        if let Some(dispatcher) = client_dispatcher.clone() {
+                        if let Some(dispatcher) = client_dispatcher {
                             let stream = match socket.into_std() {
                                 Ok(stream) => stream,
                                 Err(err) => {
@@ -998,7 +985,7 @@ pub fn run_server(args: Args, config: Config) -> Result<(), Box<dyn std::error::
                             CURRENT_CLIENT_COUNT.fetch_add(-1, Ordering::SeqCst);
                             return;
                         }
-                        if let Some(dispatcher) = client_dispatcher.clone() {
+                        if let Some(dispatcher) = client_dispatcher {
                             let stream = match socket.into_std() {
                                 Ok(stream) => stream,
                                 Err(err) => {

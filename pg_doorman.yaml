@@ -236,7 +236,7 @@ general:
   # Default: 4
   worker_threads: 4
 
-  # Pin each client connection to a dedicated current-thread Tokio worker. Requires restart.
+  # Pin each client connection to one of the worker_threads current-thread Tokio workers. Requires restart.
   # Default: false
   thread_per_core: false
 

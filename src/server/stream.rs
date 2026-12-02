@@ -137,10 +137,11 @@ impl StreamInner {
         match self {
             StreamInner::TCPPlain { stream } => rebind_tcp(stream),
             StreamInner::TCPTls { stream } => {
-                rebind_tcp(stream.get_mut().get_mut().get_mut())?;
+                let socket = stream.get_mut().get_mut().get_mut();
+                rebind_tcp(socket)?;
                 // native-tls may buffer the first write unless the new registration
                 // has observed writability; without this the peer receives nothing.
-                stream.get_mut().get_mut().get_mut().writable().await
+                socket.writable().await
             }
             StreamInner::UnixSocket { stream } => rebind_unix(stream),
         }
@@ -183,14 +184,14 @@ fn rebind_tcp(stream: &mut TcpStream) -> io::Result<()> {
     let duplicated = duplicate_socket(stream.as_raw_fd())?;
     let replacement = TcpStream::from_std(duplicated.into())?;
     // Drop the old registration only after the replacement is fully registered.
-    std::mem::drop(std::mem::replace(stream, replacement));
+    *stream = replacement;
     Ok(())
 }
 
 fn rebind_unix(stream: &mut UnixStream) -> io::Result<()> {
     let duplicated = duplicate_socket(stream.as_raw_fd())?;
     let replacement = UnixStream::from_std(duplicated.into())?;
-    std::mem::drop(std::mem::replace(stream, replacement));
+    *stream = replacement;
     Ok(())
 }
 

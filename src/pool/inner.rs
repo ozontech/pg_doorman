@@ -215,17 +215,11 @@ pub(crate) struct ScalingStats {
     /// to wait on a Notify (or backoff). High values indicate `max_parallel_creates`
     /// is too low for the offered load — or that creates are slow.
     pub(crate) burst_gate_waits: AtomicU64,
-    /// Number of Phase B anticipation attempts where a direct-handoff
-    /// delivery via oneshot channel succeeded. Incremented once per
-    /// successful receive, before the recycle check.
+    /// Successful direct-handoff receives in `try_anticipate`, counted before recycling.
     pub(crate) anticipation_wakes_notify: AtomicU64,
-    /// Number of Phase 4 fall-throughs that gave up on anticipation:
-    /// the deadline was exhausted, the per-caller race-loss cap was
-    /// hit, or the wall-clock hard cap fired. Increments exactly once
-    /// per Phase 4 exit without a recyclable connection.
+    /// `try_anticipate` waits that ended without a usable handoff.
     pub(crate) anticipation_wakes_timeout: AtomicU64,
-    /// Number of times Phase 4 fell through without a recyclable connection
-    /// and the caller had to call `server_pool.create()`. Steady-state
+    /// `try_anticipate` calls that reached the fallback without a connection,
     /// should be near zero; a sustained non-zero rate means offered load
     /// exceeds what returns can serve within the caller's remaining wait
     /// budget (`query_wait_timeout` - 500 ms create reserve).
@@ -395,16 +389,19 @@ fn anticipation_base_ms(xact_p99_us: u64) -> u64 {
     }
 }
 
-/// Compute burst gate adaptive budget from xact_p99.
-/// Reuses `anticipation_base_ms` for the base, adds ±20% jitter.
-#[inline]
-fn burst_gate_budget(xact_p99_us: u64) -> Duration {
-    let base_ms = anticipation_base_ms(xact_p99_us);
+/// Apply ±20% jitter and clamp the result to the pool wait limits.
+fn jittered_budget(base_ms: u64, min_ms: u64) -> Duration {
     let jitter_range = (base_ms / 5).max(1);
     let jitter = rand::rng().random_range(0..=jitter_range * 2);
-    let budget_ms = (base_ms.saturating_sub(jitter_range) + jitter)
-        .clamp(BURST_GATE_MIN_BUDGET_MS, ANTICIPATION_HARD_CAP_MS);
+    let budget_ms =
+        (base_ms.saturating_sub(jitter_range) + jitter).clamp(min_ms, ANTICIPATION_HARD_CAP_MS);
     Duration::from_millis(budget_ms)
+}
+
+/// Compute burst gate adaptive budget from xact_p99.
+#[inline]
+fn burst_gate_budget(xact_p99_us: u64) -> Duration {
+    jittered_budget(anticipation_base_ms(xact_p99_us), BURST_GATE_MIN_BUDGET_MS)
 }
 
 /// Push a connection into the idle queue respecting the configured
@@ -782,6 +779,18 @@ impl PoolInner {
             RecycleOutcome::Empty => unreachable!("a claimed global object is never empty"),
         }
     }
+    /// Remove an abandoned waiter and return any handoff that raced with cancellation.
+    fn cancel_waiter(&self, waiter_id: u64, rx: &mut oneshot::Receiver<ObjectInner>) {
+        // The sender already restored its semaphore permit; only restore idle ownership.
+        let restored = {
+            let mut slots = self.slots.lock();
+            remove_waiter(&mut slots.waiters, waiter_id);
+            restore_late_handoff(rx, |inner| self.queue_idle(&mut slots, inner))
+        };
+        if restored {
+            self.notify_return_observers();
+        }
+    }
 
     async fn recycle_inner(&self, inner: ObjectInner, timeouts: &Timeouts) -> RecycleOutcome {
         let slots = &self.slots;
@@ -891,7 +900,7 @@ impl PoolInner {
     /// Phase C waiter scans this pool's idle vec via `evict_one_idle` and
     /// drops the returned connection to free a coordinator slot.
     ///
-    /// Same-pool waiters (Phase B anticipation, burst gate) now receive
+    /// Same-pool waiters in `try_anticipate` and `acquire_burst_gate` now receive
     /// connections via the direct-handoff oneshot channel inside
     /// `return_object` and never park on a Notify.
     #[inline(always)]
@@ -1001,17 +1010,13 @@ impl Pool {
                 .burst_gate_waits
                 .fetch_add(1, Ordering::Relaxed);
 
-            if non_blocking {
-                if let RecycleOutcome::Reused(inner) = self.inner.try_recycle_one(timeouts).await {
-                    return BurstGateOutcome::Recycled(inner);
-                }
-                return BurstGateOutcome::Timeout;
-            }
-
             // Try recycle BEFORE registering as a waiter to avoid
             // leaving dead senders in the queue on success.
             if let RecycleOutcome::Reused(inner) = self.inner.try_recycle_one(timeouts).await {
                 return BurstGateOutcome::Recycled(inner);
+            }
+            if non_blocking {
+                return BurstGateOutcome::Timeout;
             }
 
             // Adaptive timeout: waited longer than 2× xact_p99 — pool is undersized.
@@ -1066,19 +1071,7 @@ impl Pool {
                 break;
             }
 
-            // A connection could arrive between the poll of rx and the
-            // drop of the select future. Push it to idle directly —
-            // the original return_object that sent it here already
-            // called add_permits(1), so calling return_object again
-            // would double-count the permit.
-            let restored = {
-                let mut slots = self.inner.slots.lock();
-                remove_waiter(&mut slots.waiters, waiter_id);
-                restore_late_handoff(&mut rx, |inner| self.inner.queue_idle(&mut slots, inner))
-            };
-            if restored {
-                self.inner.notify_return_observers();
-            }
+            self.inner.cancel_waiter(waiter_id, &mut rx);
 
             // After a real wait, a mature global idle backend is a valid fallback.
             if let RecycleOutcome::Reused(inner) = self.inner.try_recycle_global(timeouts).await {
@@ -1187,67 +1180,62 @@ impl Pool {
         &self,
         timeouts: &Timeouts,
     ) -> Result<SemaphorePermit<'_>, PoolError> {
-        let mut try_fast = 0;
-        loop {
-            if try_fast < MAX_FAST_RETRY {
-                if let Ok(p) = self.inner.semaphore.try_acquire() {
-                    return Ok(p);
+        for _ in 0..MAX_FAST_RETRY {
+            if let Ok(p) = self.inner.semaphore.try_acquire() {
+                return Ok(p);
+            }
+            for _ in 0..4 {
+                std::hint::spin_loop();
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let non_blocking = timeouts.wait.is_some_and(|t| t.as_nanos() == 0);
+        if !non_blocking && current_worker_id().is_some() {
+            let wait_started = tokio::time::Instant::now();
+            // A shared blocking Semaphore queue can stall all current-thread workers.
+            loop {
+                match self.inner.semaphore.try_acquire() {
+                    Ok(permit) => return Ok(permit),
+                    Err(TryAcquireError::Closed) => return Err(PoolError::Closed),
+                    Err(TryAcquireError::NoPermits) => {}
                 }
-                try_fast += 1;
+                if timeouts
+                    .wait
+                    .is_some_and(|duration| wait_started.elapsed() >= duration)
+                {
+                    return Err(PoolError::Timeout(TimeoutType::Wait));
+                }
+                if wait_started.elapsed() >= SEMAPHORE_POLL_BUDGET {
+                    break;
+                }
                 for _ in 0..4 {
                     std::hint::spin_loop();
                 }
                 tokio::task::yield_now().await;
-                continue;
             }
-
-            let non_blocking = timeouts.wait.is_some_and(|t| t.as_nanos() == 0);
-            if !non_blocking && current_worker_id().is_some() {
-                let wait_started = tokio::time::Instant::now();
-                // A shared blocking Semaphore queue can stall all current-thread workers.
-                loop {
-                    match self.inner.semaphore.try_acquire() {
-                        Ok(permit) => return Ok(permit),
-                        Err(TryAcquireError::Closed) => return Err(PoolError::Closed),
-                        Err(TryAcquireError::NoPermits) => {}
+        }
+        if non_blocking {
+            self.inner.semaphore.try_acquire().map_err(|e| match e {
+                TryAcquireError::Closed => PoolError::Closed,
+                TryAcquireError::NoPermits => PoolError::Timeout(TimeoutType::Wait),
+            })
+        } else {
+            match timeouts.wait {
+                Some(duration) => {
+                    match tokio::time::timeout(duration, self.inner.semaphore.acquire()).await {
+                        Ok(Ok(p)) => Ok(p),
+                        Ok(Err(_)) => Err(PoolError::Closed),
+                        Err(_) => Err(PoolError::Timeout(TimeoutType::Wait)),
                     }
-                    if timeouts
-                        .wait
-                        .is_some_and(|duration| wait_started.elapsed() >= duration)
-                    {
-                        return Err(PoolError::Timeout(TimeoutType::Wait));
-                    }
-                    if wait_started.elapsed() >= SEMAPHORE_POLL_BUDGET {
-                        break;
-                    }
-                    for _ in 0..4 {
-                        std::hint::spin_loop();
-                    }
-                    tokio::task::yield_now().await;
                 }
+                None => self
+                    .inner
+                    .semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| PoolError::Closed),
             }
-            return if non_blocking {
-                self.inner.semaphore.try_acquire().map_err(|e| match e {
-                    TryAcquireError::Closed => PoolError::Closed,
-                    TryAcquireError::NoPermits => PoolError::Timeout(TimeoutType::Wait),
-                })
-            } else {
-                match timeouts.wait {
-                    Some(duration) => {
-                        match tokio::time::timeout(duration, self.inner.semaphore.acquire()).await {
-                            Ok(Ok(p)) => Ok(p),
-                            Ok(Err(_)) => Err(PoolError::Closed),
-                            Err(_) => Err(PoolError::Timeout(TimeoutType::Wait)),
-                        }
-                    }
-                    None => self
-                        .inner
-                        .semaphore
-                        .acquire()
-                        .await
-                        .map_err(|_| PoolError::Closed),
-                }
-            };
         }
     }
 
@@ -1331,13 +1319,11 @@ impl Pool {
                     .address()
                     .stats
                     .get_xact_percentiles();
-                let base_ms = anticipation_base_ms(xact_p99_us);
-                // ±20% jitter to prevent synchronized creates across pools
-                let jitter_range = (base_ms / 5).max(1);
-                let jitter = rand::rng().random_range(0..=jitter_range * 2);
-                let cap_ms = (base_ms.saturating_sub(jitter_range) + jitter)
-                    .clamp(ANTICIPATION_MIN_BUDGET_MS, ANTICIPATION_HARD_CAP_MS);
-                let effective_budget = total_budget.min(Duration::from_millis(cap_ms));
+                let budget = jittered_budget(
+                    anticipation_base_ms(xact_p99_us),
+                    ANTICIPATION_MIN_BUDGET_MS,
+                );
+                let effective_budget = total_budget.min(budget);
 
                 let (tx, mut rx) = oneshot::channel();
                 let waiter_id = push_waiter(&mut self.inner.slots.lock(), tx);
@@ -1353,16 +1339,7 @@ impl Pool {
                         }
                     }
                     _ => {
-                        let restored = {
-                            let mut slots = self.inner.slots.lock();
-                            remove_waiter(&mut slots.waiters, waiter_id);
-                            restore_late_handoff(&mut rx, |inner| {
-                                self.inner.queue_idle(&mut slots, inner)
-                            })
-                        };
-                        if restored {
-                            self.inner.notify_return_observers();
-                        }
+                        self.inner.cancel_waiter(waiter_id, &mut rx);
                         self.inner
                             .scaling_stats
                             .anticipation_wakes_timeout
@@ -2317,7 +2294,7 @@ mod tests {
 
     #[tokio::test]
     async fn notify_one_buffered_when_registered_before_signal() {
-        // The Phase 4 anticipation loop relies on this property: a
+        // `try_anticipate` relies on this property: a
         // notified() registered before notify_one() must wake immediately,
         // even if the await happens after the signal fires.
         let notify = std::sync::Arc::new(Notify::new());
@@ -2334,7 +2311,7 @@ mod tests {
     #[tokio::test]
     async fn notify_one_wakes_exactly_one_waiter() {
         // Anti-thundering-herd guarantee: a single return_object must wake
-        // exactly one Phase 4 anticipation waiter, not all of them.
+        // exactly one anticipation waiter, not all of them.
         //
         // Synchronization is barrier-based, not sleep-based: each waiter
         // signals it has parked on `notified()` BEFORE awaiting, so the
