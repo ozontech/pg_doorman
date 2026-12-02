@@ -1,8 +1,9 @@
-//! Independent read/write access to one buffered backend transport.
+//! Independent read/write access to one backend transport.
 //!
 //! Like `tokio::io::split`, the lock covers a single poll, never an await.
-//! Keeping the TLS stream and both buffers together also preserves the
-//! transport access needed by idle checks and best-effort Terminate.
+//! Reads are buffered. Writes go directly to the transport so partial writes
+//! reset the write idle timeout. Idle checks and best-effort Terminate can
+//! still access the transport directly.
 
 use std::future::poll_fn;
 use std::future::Future;
@@ -14,7 +15,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 
 use crate::errors::Error;
 
@@ -138,15 +139,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ClientWriteProbe<'_, W> {
 
 #[derive(Debug)]
 pub(crate) struct BackendStream<S = StreamInner> {
-    inner: Arc<Mutex<BufStream<S>>>,
+    inner: Arc<Mutex<BufReader<S>>>,
 }
 
 pub(crate) struct BackendWriter<S> {
-    inner: Arc<Mutex<BufStream<S>>>,
+    inner: Arc<Mutex<BufReader<S>>>,
 }
 
 impl<S: AsyncRead + AsyncWrite> BackendStream<S> {
-    pub(crate) fn new(stream: BufStream<S>) -> Self {
+    pub(crate) fn new(stream: BufReader<S>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(stream)),
         }
@@ -227,7 +228,7 @@ mod tests {
 
     async fn exchange(concurrent: bool) {
         let (transport, mut peer) = tokio::io::duplex(64);
-        let mut stream = BackendStream::new(BufStream::with_capacity(32, 32, transport));
+        let mut stream = BackendStream::new(BufReader::with_capacity(32, transport));
         let mut writer = stream.writer();
         let request = vec![b'Q'; 4096];
         let response = vec![b'D'; 4096];
@@ -406,17 +407,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_progress_restarts_the_idle_countdown() {
+    async fn backend_stream_write_progress_restarts_the_idle_countdown() {
         // The peer takes 16 bytes every 30 ms: the transfer lasts longer than
         // the idle limit, but no single stall comes close to it.
-        let (mut writer, mut backend) = tokio::io::duplex(16);
+        let (transport, mut backend) = tokio::io::duplex(16);
+        let stream = BackendStream::new(BufReader::new(transport));
+        let mut writer = stream.writer();
         let request = vec![b'Q'; 16 * 16];
         let peer = async {
-            let mut chunk = [0u8; 16];
-            for _ in 0..request.len() / chunk.len() {
+            let mut received = vec![0; request.len()];
+            for chunk in received.chunks_mut(16) {
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                backend.read_exact(&mut chunk).await.unwrap();
+                backend.read_exact(chunk).await.unwrap();
             }
+            Ok(received)
         };
         let send_complete = AtomicBool::new(false);
         let bytes_sent = AtomicUsize::new(0);
@@ -429,8 +433,13 @@ mod tests {
             &bytes_sent,
             async { Ok(()) },
         );
-        let (_, result) = tokio::join!(peer, roundtrip);
-        result.unwrap();
+        let (_, received) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(roundtrip, peer)
+        })
+        .await
+        .expect("backend exchange did not finish")
+        .expect("backend writes kept making progress");
+        assert_eq!(received, request);
         assert!(started.elapsed() > IDLE);
         assert_eq!(bytes_sent.load(Ordering::Relaxed), request.len());
         assert!(send_complete.load(Ordering::Relaxed));

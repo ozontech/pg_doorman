@@ -139,9 +139,9 @@ impl StreamInner {
         matches!(self, StreamInner::TCPTls { .. })
     }
 
-    /// Non-blocking read attempt on the raw socket (bypasses BufStream).
+    /// Non-blocking read attempt on the raw socket (bypasses the read buffer).
     /// Used to verify that `readable()` readiness is genuine, not spurious
-    /// from BufStream buffering. Returns WouldBlock if no data available.
+    /// from buffering. Returns WouldBlock if no data available.
     pub fn try_read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             StreamInner::TCPPlain { stream } => stream.try_read(buf),

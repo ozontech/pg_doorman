@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use bytes::{Buf, BufMut, BytesMut};
 use log::{error, info, warn};
 use lru::LruCache;
-use tokio::io::{AsyncReadExt, BufStream};
+use tokio::io::{AsyncReadExt, BufReader};
 
 use crate::auth::scram_client::ScramSha256;
 use crate::config::{get_config, tls, Address, BackendAuthMethod, User};
@@ -295,7 +295,7 @@ impl Server {
     }
 
     /// Returns a future that completes when the server socket becomes readable.
-    /// Between queries in a transaction, BufStream is empty (everything was read
+    /// Between queries in a transaction, the read buffer is empty (everything was read
     /// up to ReadyForQuery), so readable on the underlying socket correctly
     /// reflects new data from the server (e.g., FATAL after idle_in_transaction_session_timeout).
     pub async fn server_readable(&self) {
@@ -1101,7 +1101,7 @@ impl Server {
 
                     let server = Server {
                         address: address.to_owned(),
-                        stream: BackendStream::new(BufStream::new(stream)),
+                        stream: BackendStream::new(BufReader::new(stream)),
                         roundtrip_in_progress: false,
                         write_idle_timeout: Some(config.general.server_write_idle_timeout.as_std())
                             .filter(|timeout| !timeout.is_zero()),
@@ -1170,7 +1170,7 @@ impl Server {
         let connected_with_tls = stream.is_tls();
         Self {
             address: Address::default(),
-            stream: BackendStream::new(BufStream::with_capacity(64, 64, stream)),
+            stream: BackendStream::new(BufReader::with_capacity(64, stream)),
             roundtrip_in_progress: false,
             write_idle_timeout: None,
             buffer: BytesMut::new(),
