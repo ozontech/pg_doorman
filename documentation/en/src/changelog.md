@@ -1,6 +1,6 @@
 # Changelog
 
-### 3.11.3
+### 3.12.0
 
 #### Large batches no longer stall, and the backend send timeout counts idle time only
 
@@ -35,8 +35,6 @@ is now on idle time and is configurable.
 - A client that stopped reading replies gets a closed connection without
   the ErrorResponse.
 
-### 3.11.2
-
 #### Talos routes `s2i|`-prefixed clients through a service pool
 
 For `user=talos`, the pool-user selection now also understands
@@ -48,8 +46,6 @@ the part of the `clientId` after the `|` separator. For a `clientId` of
 
 Selection order: `clientId`, `srv-<clientId>`, `srv-<service-name>`
 (for `s2i|`-prefixed `clientId`), then the max token role. 
-
-### 3.11.1
 
 #### Pool-level `sync_server_parameters` override
 
