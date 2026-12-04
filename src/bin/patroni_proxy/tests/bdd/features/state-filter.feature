@@ -75,7 +75,7 @@ Feature: Member state filtering
     Given I open session to 'replicas' named 'replica_session'
     Then session 'replica_session' is closed
 
-  Scenario: Member changes state from 'starting' to 'running' becomes available
+  Scenario: Member changes state from 'starting' to 'streaming' becomes available
     Given mock backend server 'pg_replica' for ping-pong protocol
     And mock Patroni server 'node1' with response:
       """
@@ -127,7 +127,7 @@ Feature: Member state filtering
     # Connection accepts but immediately closes (no backends)
     Given I open session to 'replicas' named 'starting_session'
     Then session 'starting_session' is closed
-    # Update replica state to 'running'
+    # Update replica state to 'streaming'
     When mock Patroni server 'node1' response is updated to:
       """
       {
@@ -147,7 +147,7 @@ Feature: Member state filtering
             "host": "127.0.0.1",
             "port": ${BACKEND_PG_REPLICA_PORT},
             "role": "replica",
-            "state": "running",
+            "state": "streaming",
             "api_url": "http://127.0.0.1:8009/patroni",
             "timeline": 1,
             "lag": 0
