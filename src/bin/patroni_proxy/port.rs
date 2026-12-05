@@ -189,7 +189,7 @@ impl Port {
     /// Checks if a member is eligible for this port
     fn is_member_eligible(&self, member: &Member) -> bool {
         // Check state - must be running
-        if member.state != "running" {
+        if member.state != "running" && member.state != "streaming" {
             return false;
         }
 
