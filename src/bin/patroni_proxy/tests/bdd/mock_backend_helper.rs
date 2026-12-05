@@ -21,10 +21,15 @@ pub struct MockBackend {
 
 impl MockBackend {
     /// Start a new named mock backend server on a free port
+    /// When name ends with a 6, uses IPv6 instead of IPv4.
     pub fn start(name: String) -> Self {
         let port = allocate_port();
-        let listener =
-            TcpListener::bind(format!("127.0.0.1:{}", port)).expect("Failed to bind mock backend");
+        let listen_addr = if name.ends_with('6') {
+            format!("[::1]:{}", port)
+        } else {
+            format!("127.0.0.1:{}", port)
+        };
+        let listener = TcpListener::bind(listen_addr).expect("Failed to bind mock backend");
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);

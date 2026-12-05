@@ -3,6 +3,7 @@ use crate::utils::{create_temp_file, get_stdio_config, is_debug_mode};
 use crate::world::PatroniProxyWorld;
 use cucumber::{gherkin::Step, given, when};
 use std::fs;
+use std::net::SocketAddr;
 use std::process::{Child, Command};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -46,12 +47,10 @@ pub async fn start_proxy_with_config(world: &mut PatroniProxyWorld, step: &Step)
 
     // Wait for patroni_proxy to be ready
     if let Some(ref api_addr) = world.api_listen_address {
-        let port = api_addr
-            .split(':')
-            .next_back()
-            .and_then(|p| p.parse::<u16>().ok())
-            .expect("Invalid API listen address");
-        wait_for_proxy_ready(port, world.proxy_process.as_mut().unwrap()).await;
+        let addr: SocketAddr = api_addr
+            .parse()
+            .unwrap();
+        wait_for_proxy_ready(addr, world.proxy_process.as_mut().unwrap()).await;
     } else {
         // If no API address, just wait a bit
         sleep(Duration::from_millis(500)).await;
@@ -59,7 +58,7 @@ pub async fn start_proxy_with_config(world: &mut PatroniProxyWorld, step: &Step)
 }
 
 /// Helper function to wait for patroni_proxy to be ready (max 10 seconds)
-async fn wait_for_proxy_ready(port: u16, child: &mut Child) {
+async fn wait_for_proxy_ready(addr: SocketAddr, child: &mut Child) {
     use std::io::Read;
 
     let mut success = false;
@@ -83,7 +82,7 @@ async fn wait_for_proxy_ready(port: u16, child: &mut Child) {
                 );
             }
             Ok(None) => {
-                if std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok() {
+                if std::net::TcpStream::connect(addr).is_ok() {
                     success = true;
                     break;
                 }
@@ -111,8 +110,8 @@ async fn wait_for_proxy_ready(port: u16, child: &mut Child) {
         let _ = child.wait();
 
         panic!(
-            "patroni_proxy failed to start on port {} (timeout 10s)\n\n=== stdout ===\n{}\n=== stderr ===\n{}",
-            port, stdout_output, stderr_output
+            "patroni_proxy failed to start on {} (timeout 10s)\n\n=== stdout ===\n{}\n=== stderr ===\n{}",
+            addr, stdout_output, stderr_output
         );
     }
 }
@@ -124,18 +123,27 @@ pub fn stop_proxy(child: &mut Child) {
 }
 
 /// Define API listen address before starting
-#[given("API listen address is allocated")]
-pub async fn define_api_listen_address(world: &mut PatroniProxyWorld) {
+#[given(regex = r"^API(6?) listen address is allocated$")]
+pub async fn define_api_listen_address(world: &mut PatroniProxyWorld, protocol: String) {
     let port = allocate_port();
-    let listen_addr = format!("127.0.0.1:{}", port);
+    let listen_addr = if protocol.ends_with('6') {
+        format!("[::1]:{}", port)
+    } else {
+        format!("127.0.0.1:{}", port)
+    };
     world.api_listen_address = Some(listen_addr);
 }
 
 /// Allocate a single proxy port by name
+/// When name ends with a 6, uses IPv6 instead of IPv4.
 #[given(regex = r"^proxy port '(.+)' is allocated$")]
 pub async fn allocate_proxy_port(world: &mut PatroniProxyWorld, port_name: String) {
     let port = allocate_port();
-    let listen_addr = format!("127.0.0.1:{}", port);
+    let listen_addr = if port_name.ends_with('6') {
+        format!("[::1]:{}", port)
+    } else {
+        format!("127.0.0.1:{}", port)
+    };
     world.proxy_listen_addresses.insert(port_name, listen_addr);
 }
 

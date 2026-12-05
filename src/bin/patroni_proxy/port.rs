@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -30,8 +31,16 @@ impl Backend {
         }
     }
 
-    fn addr(&self) -> Result<SocketAddr, std::net::AddrParseError> {
-        format!("{}:{}", self.host, self.port).parse()
+    /// host may be an IPv4, IPv6, or hostname. Hostnames should resolve to a single IP; if
+    /// multiple, uses the first resolved IP only (typically IPv6 when dualstack).
+    fn addr(&self) -> io::Result<SocketAddr> {
+        (self.host.as_str(), self.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no addresses for host",
+            ))
     }
 
     fn increment_connections(&self) -> u64 {
