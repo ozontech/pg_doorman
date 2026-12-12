@@ -249,85 +249,7 @@ where
             &pool_name,
         );
         let admin = matches!(pool_name.as_str(), "pgdoorman" | "pgbouncer");
-        // TALOS
-        {
-            // If md5 or scram is allowed, we can try to authenticate with Talos.
-            let hba_ok = client_identifier.hba_md5 == CheckResult::Allow
-                || client_identifier.hba_scram == CheckResult::Allow;
-            let config = config_arc();
-            if hba_ok
-                && config
-                    .talos
-                    .matches_username(username_from_parameters, admin)
-            {
-                plain_password_challenge(&mut write).await?;
-                let talos_token_response = read_password(&mut read).await?;
-                let talos_token_with_nul = match str::from_utf8(&talos_token_response) {
-                    Ok(token) => token,
-                    Err(_) => {
-                        error_response_terminal(
-                            &mut write,
-                            "Invalid Talos token format. Token must be valid UTF-8 text.",
-                            "3D000",
-                        )
-                        .await?;
-                        return Err(Error::AuthError(format!(
-                            "Failed to parse Talos token as UTF-8 for user: {username_from_parameters}"
-                        )));
-                    }
-                };
-                let talos_token = match CStr::from_bytes_until_nul(talos_token_with_nul.as_ref()) {
-                    Ok(token) => match token.to_str() {
-                        Ok(s) => s.to_string(),
-                        Err(_) => {
-                            error_response_terminal(
-                                &mut write,
-                                "Invalid Talos token: contains non-UTF-8 bytes.",
-                                "28000",
-                            )
-                            .await?;
-                            return Err(Error::AuthError(
-                                "Talos token contains non-UTF-8 bytes".to_string(),
-                            ));
-                        }
-                    },
-                    Err(_) => {
-                        error_response_terminal(
-                            &mut write,
-                            "Invalid Talos token format. Token must be a null-terminated string.",
-                            "3D000",
-                        )
-                        .await?;
-                        return Err(Error::AuthError(format!(
-                            "Failed to convert Talos token to string for user: {username_from_parameters}. Token must be null-terminated."
-                        )));
-                    }
-                };
-                let talos_databases = config.talos.databases.clone();
-                let token = match extract_talos_token(talos_token, talos_databases).await {
-                    Ok(token) => token,
-                    Err(err) => {
-                        error_response_terminal(
-                            &mut write,
-                            format!("Invalid Talos token: {err:?}").as_str(),
-                            "3D000",
-                        )
-                        .await?;
-                        return Err(Error::AuthError(format!("Invalid Talos token: {err:?}")));
-                    }
-                };
-                let resolved = resolve_talos_user(
-                    pool_name.as_str(),
-                    &token.client_id,
-                    token.role,
-                    crate::pool::pool_exists,
-                );
-                log_talos_routing(&token.client_id, pool_name.as_str(), token.role, &resolved);
-                client_identifier.application_name = token.client_id.clone();
-                client_identifier.username = resolved.username;
-                client_identifier.is_talos = true;
-            }
-        }
+        Self::try_authenticate_talos(&mut read, &mut write, &mut client_identifier, admin).await?;
 
         // Kick any client that's not admin while we're in admin-only mode.
         if !admin && admin_only {
@@ -465,6 +387,100 @@ where
             #[cfg(all(unix, feature = "tls-migration"))]
             ssl_ptr,
         })
+    }
+
+    /// Leave unmatched clients unchanged. Once challenged, a failed Talos
+    /// login must terminate startup without falling back to password auth.
+    async fn try_authenticate_talos(
+        read: &mut S,
+        write: &mut T,
+        client_identifier: &mut ClientIdentifier,
+        admin: bool,
+    ) -> Result<(), Error> {
+        if client_identifier.hba_md5 != CheckResult::Allow
+            && client_identifier.hba_scram != CheckResult::Allow
+        {
+            return Ok(());
+        }
+
+        let config = config_arc();
+        let username = &client_identifier.username;
+        if !config.talos.matches_username(username, admin) {
+            return Ok(());
+        }
+
+        plain_password_challenge(write).await?;
+        let talos_token_response = read_password(read).await?;
+        let talos_token_with_nul = match str::from_utf8(&talos_token_response) {
+            Ok(token) => token,
+            Err(_) => {
+                error_response_terminal(
+                    write,
+                    "Invalid Talos token format. Token must be valid UTF-8 text.",
+                    "3D000",
+                )
+                .await?;
+                return Err(Error::AuthError(format!(
+                    "Failed to parse Talos token as UTF-8 for user: {username}"
+                )));
+            }
+        };
+        let talos_token = match CStr::from_bytes_until_nul(talos_token_with_nul.as_ref()) {
+            Ok(token) => match token.to_str() {
+                Ok(s) => s.to_string(),
+                Err(_) => {
+                    error_response_terminal(
+                        write,
+                        "Invalid Talos token: contains non-UTF-8 bytes.",
+                        "28000",
+                    )
+                    .await?;
+                    return Err(Error::AuthError(
+                        "Talos token contains non-UTF-8 bytes".to_string(),
+                    ));
+                }
+            },
+            Err(_) => {
+                error_response_terminal(
+                    write,
+                    "Invalid Talos token format. Token must be a null-terminated string.",
+                    "3D000",
+                )
+                .await?;
+                return Err(Error::AuthError(format!(
+                    "Failed to convert Talos token to string for user: {username}. Token must be null-terminated."
+                )));
+            }
+        };
+        let talos_databases = config.talos.databases.clone();
+        let token = match extract_talos_token(talos_token, talos_databases).await {
+            Ok(token) => token,
+            Err(err) => {
+                error_response_terminal(
+                    write,
+                    format!("Invalid Talos token: {err:?}").as_str(),
+                    "3D000",
+                )
+                .await?;
+                return Err(Error::AuthError(format!("Invalid Talos token: {err:?}")));
+            }
+        };
+        let resolved = resolve_talos_user(
+            &client_identifier.pool_name,
+            &token.client_id,
+            token.role,
+            crate::pool::pool_exists,
+        );
+        log_talos_routing(
+            &token.client_id,
+            &client_identifier.pool_name,
+            token.role,
+            &resolved,
+        );
+        client_identifier.application_name = token.client_id;
+        client_identifier.username = resolved.username;
+        client_identifier.is_talos = true;
+        Ok(())
     }
 
     /// Handle cancel request.
