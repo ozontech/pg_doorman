@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use crate::auth::authenticate;
 use crate::auth::hba::CheckResult;
 use crate::auth::talos::{extract_talos_token, log_talos_routing, resolve_talos_user};
-use crate::config::{check_hba, get_config};
+use crate::config::{check_hba, config_arc, get_config};
 use crate::errors::{ClientIdentifier, Error};
 use crate::messages::constants::*;
 use crate::messages::{
@@ -248,11 +248,13 @@ where
             username_from_parameters,
             &pool_name,
         );
+        // TALOS
         {
             // If md5 or scram is allowed, we can try to authenticate with Talos.
             let hba_ok = client_identifier.hba_md5 == CheckResult::Allow
                 || client_identifier.hba_scram == CheckResult::Allow;
-            if username_from_parameters == TALOS_USERNAME && hba_ok {
+            let config = config_arc();
+            if hba_ok && username_from_parameters == &config.talos.username {
                 plain_password_challenge(&mut write).await?;
                 let talos_token_response = read_password(&mut read).await?;
                 let talos_token_with_nul = match str::from_utf8(&talos_token_response) {
@@ -265,7 +267,7 @@ where
                         )
                         .await?;
                         return Err(Error::AuthError(format!(
-                            "Failed to parse Talos token as UTF-8 for user: {TALOS_USERNAME}"
+                            "Failed to parse Talos token as UTF-8 for user: {username_from_parameters}"
                         )));
                     }
                 };
@@ -292,11 +294,11 @@ where
                         )
                         .await?;
                         return Err(Error::AuthError(format!(
-                            "Failed to convert Talos token to string for user: {TALOS_USERNAME}. Token must be null-terminated."
+                            "Failed to convert Talos token to string for user: {username_from_parameters}. Token must be null-terminated."
                         )));
                     }
                 };
-                let talos_databases = get_config().talos.databases;
+                let talos_databases = config.talos.databases.clone();
                 let token = match extract_talos_token(talos_token, talos_databases).await {
                     Ok(token) => token,
                     Err(err) => {

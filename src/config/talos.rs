@@ -5,27 +5,62 @@ use serde_derive::{Deserialize, Serialize};
 use crate::auth::talos::load_talos_pub_key;
 use crate::errors::Error;
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, Debug, Hash, Eq, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug, Hash, Eq)]
 pub struct Talos {
+    #[serde(default = "Talos::default_username")]
+    pub username: String,
     pub keys: Vec<String>,
     pub databases: Vec<String>,
 }
 
+impl Default for Talos {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl Talos {
+    pub fn empty() -> Self {
+        Self {
+            username: Self::default_username(),
+            keys: vec![],
+            databases: vec![],
+        }
+    }
+
+    fn default_username() -> String {
+        "talos".to_owned()
+    }
+
     pub async fn validate(&mut self) -> Result<(), Error> {
         for key_file in self.keys.iter() {
             load_talos_pub_key(key_file.to_string()).await?
         }
         Ok(())
     }
-    pub fn empty() -> Self {
-        Talos {
-            keys: vec![],
-            databases: vec![],
-        }
-    }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.databases.is_empty()
+        self == &Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn username_defaults_to_talos() {
+        let legacy: Talos = serde_yaml::from_str("keys: []\ndatabases: []").unwrap();
+        assert_eq!(legacy.username, "talos");
+        assert!(legacy.is_empty());
+    }
+
+    #[test]
+    fn custom_username_survives_serialization() {
+        let custom: Talos = toml::from_str("username = 'sso'\nkeys = []\ndatabases = []").unwrap();
+        assert_eq!(custom.username, "sso");
+        assert!(!custom.is_empty());
+        let yaml = serde_yaml::to_string(&custom).unwrap();
+        assert_eq!(serde_yaml::from_str::<Talos>(&yaml).unwrap(), custom);
     }
 }

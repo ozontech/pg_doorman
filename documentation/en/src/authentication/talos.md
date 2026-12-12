@@ -6,10 +6,10 @@ If you operate inside Ozon's Talos identity stack, this is the integration. Outs
 
 ## How it works
 
-1. A client connects with username `talos` and a JWT as the password.
-2. PgDoorman reads the `kid` field from the JWT header and looks up the matching public key in `general.talos.keys`.
+1. A client connects with the username set by `talos.username` (default `talos`) and a JWT as the password.
+2. PgDoorman reads the `kid` field from the JWT header and looks up the matching public key in `talos.keys`.
 3. The token is verified (RS256, `exp`, `nbf`).
-4. PgDoorman walks `resource_access` keys, splits each on `:`, and matches the part **after the colon** against `general.talos.databases`. So a key like `"postgres.stg:billing"` matches the `billing` database. The roles from every matching entry are collected; the highest wins (`owner` > `read_write` > `read_only`).
+4. PgDoorman walks `resource_access` keys, splits each on `:`, and matches the part **after the colon** against `talos.databases`. So a key like `"postgres.stg:billing"` matches the `billing` database. The roles from every matching entry are collected; the highest wins (`owner` > `read_write` > `read_only`).
 5. The connection is authenticated against a pool user named after the role: `owner`, `read_write`, or `read_only`. That user must exist in the pool with `server_username` and `server_password` configured.
 
 The client identity (`clientId` from the token) is preserved in `application_name` and audit logs.
@@ -20,13 +20,15 @@ The client identity (`clientId` from the token) is preserved in `application_nam
 general:
   host: "0.0.0.0"
   port: 6432
-  talos:
-    keys:
-      - "/etc/pg_doorman/talos/keys/abc123.pem"
-      - "/etc/pg_doorman/talos/keys/def456.pem"
-    databases:
-      - "billing"
-      - "inventory"
+
+talos:
+  username: "talos"
+  keys:
+    - "/etc/pg_doorman/talos/keys/abc123.pem"
+    - "/etc/pg_doorman/talos/keys/def456.pem"
+  databases:
+    - "billing"
+    - "inventory"
 
 pools:
   billing:
@@ -71,19 +73,19 @@ The file stem of each key (`abc123`, `def456`) is the `kid` matched against the 
 }
 ```
 
-`resource_access` keys must include a colon. PgDoorman ignores everything before it and matches the suffix against `general.talos.databases`. A token built without the colon prefix will produce no role and authentication will fail with "Token may not contain valid roles for the requested databases".
+`resource_access` keys must include a colon. PgDoorman ignores everything before it and matches the suffix against `talos.databases`. A token built without the colon prefix will produce no role and authentication will fail with "Token may not contain valid roles for the requested databases".
 
 A client connecting to `inventory` with this token lands in the `read_write` user (max of the two listed roles).
 
 ## Dispatch order
 
-Talos has highest priority. If a client connects with username `talos` and `general.talos.keys` is non-empty, no other authentication method is tried.
+Talos has highest priority. PgDoorman tries Talos first when the username matches `talos.username` and HBA allows MD5 or SCRAM for that user.
 
 See [Overview](overview.md#dispatch-order).
 
 ## Caveats
 
-- Talos requires the special `talos` username. Non-Talos clients use other authentication methods normally.
+- If you change `talos.username`, update client connections and any HBA rules that name the old user.
 - The role-to-user mapping is fixed: `owner`, `read_write`, `read_only`. Custom role names need code changes.
 - Multiple roles in the same `resource_access` entry collapse to the maximum. There is no "deny" semantics.
 - Public keys are loaded once at startup and reloaded on `SIGHUP`.

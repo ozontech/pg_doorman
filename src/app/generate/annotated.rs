@@ -1273,6 +1273,8 @@ fn write_talos_section(w: &mut ConfigWriter) {
     match w.format {
         ConfigFormat::Toml => {
             w.comment(0, "[talos]");
+            w.comment(0, &format!("# {}", f.text("talos_username").get(w.russian)));
+            w.comment(0, r#"username = "talos""#);
             w.comment(0, &format!("# {}", f.text("talos_keys").get(w.russian)));
             w.comment(
                 0,
@@ -1286,6 +1288,11 @@ fn write_talos_section(w: &mut ConfigWriter) {
         }
         ConfigFormat::Yaml => {
             w.comment(0, "talos:");
+            w.comment(
+                0,
+                &format!("  # {}", f.text("talos_username").get(w.russian)),
+            );
+            w.comment(0, r#"  username: "talos""#);
             w.comment(0, &format!("  # {}", f.text("talos_keys").get(w.russian)));
             w.comment(0, "  keys:");
             w.comment(0, "    - \"/etc/pg_doorman/talos/public-key-1.pem\"");
