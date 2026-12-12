@@ -32,6 +32,14 @@ impl Talos {
         "talos".to_owned()
     }
 
+    /// Keep wildcard matching out of the admin console's password exchange.
+    pub(crate) fn matches_username(&self, client_username: &str, admin: bool) -> bool {
+        match self.username.as_str() {
+            "*" => !admin,
+            talos_username => talos_username == client_username,
+        }
+    }
+
     pub async fn validate(&mut self) -> Result<(), Error> {
         for key_file in self.keys.iter() {
             load_talos_pub_key(key_file.to_string()).await?
@@ -53,6 +61,26 @@ mod tests {
         let legacy: Talos = serde_yaml::from_str("keys: []\ndatabases: []").unwrap();
         assert_eq!(legacy.username, "talos");
         assert!(legacy.is_empty());
+    }
+
+    #[test]
+    fn wildcard_matches_all_pool_users_but_skips_admin_databases() {
+        for cfg in ["username: '*'\nkeys: []\ndatabases: []", "username: \"*\"\nkeys: []\ndatabases: []"] {
+            let talos: Talos = serde_yaml::from_str(cfg).unwrap();
+            assert!(talos.matches_username("alice", false));
+            assert!(talos.matches_username("talos", false));
+            assert!(!talos.matches_username("alice", true));
+        }
+    }
+
+    #[test]
+    fn only_a_standalone_star_is_a_wildcard() {
+        let talos = Talos {
+            username: "app*".to_owned(),
+            ..Talos::default()
+        };
+        assert!(talos.matches_username("app*", false));
+        assert!(!talos.matches_username("app1", false));
     }
 
     #[test]

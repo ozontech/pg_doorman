@@ -81,6 +81,8 @@ A client connecting to `inventory` with this token lands in the `read_write` use
 
 Talos has highest priority. PgDoorman tries Talos first when the username matches `talos.username` and HBA allows MD5 or SCRAM for that user.
 
+Set `username: "*"` in the `talos` section to accept any client username for database pools. HBA still checks the original username. Every matching connection must supply a valid Talos JWT, with no password fallback. The wildcard skips the `pgdoorman` and `pgbouncer` admin databases.
+
 See [Overview](overview.md#dispatch-order).
 
 ## Caveats

@@ -248,13 +248,18 @@ where
             username_from_parameters,
             &pool_name,
         );
+        let admin = matches!(pool_name.as_str(), "pgdoorman" | "pgbouncer");
         // TALOS
         {
             // If md5 or scram is allowed, we can try to authenticate with Talos.
             let hba_ok = client_identifier.hba_md5 == CheckResult::Allow
                 || client_identifier.hba_scram == CheckResult::Allow;
             let config = config_arc();
-            if hba_ok && username_from_parameters == &config.talos.username {
+            if hba_ok
+                && config
+                    .talos
+                    .matches_username(username_from_parameters, admin)
+            {
                 plain_password_challenge(&mut write).await?;
                 let talos_token_response = read_password(&mut read).await?;
                 let talos_token_with_nul = match str::from_utf8(&talos_token_response) {
@@ -323,12 +328,6 @@ where
                 client_identifier.is_talos = true;
             }
         }
-
-        let admin = ["pgdoorman", "pgbouncer"]
-            .iter()
-            .filter(|db| **db == pool_name)
-            .count()
-            == 1;
 
         // Kick any client that's not admin while we're in admin-only mode.
         if !admin && admin_only {

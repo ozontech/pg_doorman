@@ -23,7 +23,7 @@ LDAP, Kerberos GSSAPI, certificate-based auth, and SCRAM channel binding (`scram
 
 After HBA, PgDoorman picks a credential method in this order:
 
-1. **Talos.** Activated when the client connects with the username set by `talos.username` (default `talos`). The client's password is parsed as a JWT, the role (`owner` / `read_write` / `read_only`) is extracted, and the connection continues under that derived identity.
+1. **Talos.** Applies when HBA allows MD5 or SCRAM and the username matches `talos.username` (default `talos`, `"*"` for all pool users). The client's password is parsed as a JWT, the role (`owner` / `read_write` / `read_only`) is extracted, and the connection continues under that derived identity.
 2. **HBA Trust.** If `pg_hba.conf` matched a `trust` rule, no credential check happens.
 3. **PAM.** If the matched user has `auth_pam_service` set, credentials go to PAM (Linux only). PAM wins over a static password.
 4. **SCRAM static.** If the user's `password` in config starts with `SCRAM-SHA-256$`, PgDoorman runs SCRAM authentication.

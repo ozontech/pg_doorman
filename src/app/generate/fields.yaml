@@ -164,8 +164,8 @@ texts:
     en: "Talos is an optional authentication mechanism using public key cryptography."
     ru: "Talos — опциональный механизм аутентификации на основе криптографии с открытым ключом."
   talos_username:
-    en: 'Client username for Talos authentication (default "talos").'
-    ru: 'Имя пользователя для аутентификации Talos (по умолчанию "talos").'
+    en: 'Client username for Talos (default "talos"). Use "*" for all pool users allowed by MD5 or SCRAM rules.'
+    ru: 'Имя пользователя Talos (по умолчанию "talos"). Укажите "*" для всех пользователей пулов, которым разрешены MD5 или SCRAM.'
   talos_keys:
     en: "List of public key files for Talos authentication."
     ru: "Список файлов публичных ключей для аутентификации Talos."

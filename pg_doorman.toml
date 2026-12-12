@@ -515,7 +515,7 @@ sso_require_https = false
 # ############################################################################
 # Talos is an optional authentication mechanism using public key cryptography.
 # [talos]
-# # Client username for Talos authentication (default "talos").
+# # Client username for Talos (default "talos"). Use "*" for all pool users allowed by MD5 or SCRAM rules.
 # username = "talos"
 # # List of public key files for Talos authentication.
 # keys = ["/etc/pg_doorman/talos/public-key-1.pem", "/etc/pg_doorman/talos/public-key-2.pem"]
