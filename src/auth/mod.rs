@@ -74,6 +74,32 @@ where
     S: AsyncReadExt + Unpin,
     T: AsyncWriteExt + Unpin,
 {
+    authenticate_with_fallback(
+        read,
+        write,
+        admin,
+        client_identifier,
+        pool_name,
+        username_from_parameters,
+        None,
+    )
+    .await
+}
+
+/// The Talos challenge has already collected the password when fallback is present.
+pub(crate) async fn authenticate_with_fallback<S, T>(
+    read: &mut S,
+    write: &mut T,
+    admin: bool,
+    client_identifier: &mut ClientIdentifier,
+    pool_name: &str,
+    username_from_parameters: &str,
+    password_response: Option<Vec<u8>>,
+) -> Result<AuthOutcome, Error>
+where
+    S: AsyncReadExt + Unpin,
+    T: AsyncWriteExt + Unpin,
+{
     let mut prepared_statements_enabled = false;
 
     // Authenticate admin user.
@@ -114,6 +140,7 @@ where
             pool_name,
             username_from_parameters,
             &mut prepared_statements_enabled,
+            password_response,
         )
         .await?
     };
@@ -218,43 +245,35 @@ async fn authenticate_normal_user<S, T>(
     pool_name: &str,
     username_from_parameters: &str,
     prepared_statements_enabled: &mut bool,
+    password_response: Option<Vec<u8>>,
 ) -> Result<(bool, ServerParameters, Option<OperatorManagedKeys>), Error>
 where
     S: AsyncReadExt + Unpin,
     T: AsyncWriteExt + Unpin,
 {
-    let mut pool = match get_pool(pool_name, client_identifier.username.as_str()) {
-        Some(pool) => {
-            // Dynamic pools (created by auth_query passthrough) have empty passwords.
-            // Re-authenticate via auth_query to verify credentials on every connection.
-            let pool_id = PoolIdentifier::new(pool_name, client_identifier.username.as_str());
-            if is_dynamic_pool(&pool_id) {
-                return try_auth_query(
-                    read,
-                    write,
-                    client_identifier,
-                    pool_name,
-                    username_from_parameters,
-                    prepared_statements_enabled,
-                )
-                .await;
-            }
-            pool
+    let pool = get_pool(pool_name, client_identifier.username.as_str());
+    // if static user is not found in a pool with this name, or it is a dynamic pool,
+    // then we must authenticate via auth_query
+    if pool.is_none() || is_dynamic_pool(&PoolIdentifier::new(pool_name, &client_identifier.username)) {
+        // if we already tried talos, successfully or not, then auth_query is no-no
+        if client_identifier.is_talos || password_response.is_some() {
+            // TODO: add detail/hint support in wrong_password() and send gory details to the client
+            wrong_password(write, username_from_parameters).await?;
+            return Err(Error::AuthError(
+                "Talos authentication requires a static pool user".into(),
+            ));
         }
-        None => {
-            // Static user not found — try auth_query
-            return try_auth_query(
-                read,
-                write,
-                client_identifier,
-                pool_name,
-                username_from_parameters,
-                prepared_statements_enabled,
-            )
-            .await;
-        }
-    };
-
+        return try_auth_query(
+            read,
+            write,
+            client_identifier,
+            pool_name,
+            username_from_parameters,
+            prepared_statements_enabled,
+        )
+        .await;
+    }
+    let mut pool = pool.unwrap();
     let pool_password = pool.settings.user.password.clone();
 
     // Evaluate HBA once for this connection
@@ -286,6 +305,7 @@ where
             username_from_parameters,
             pool_name,
             &client_identifier.addr,
+            password_response,
         )
         .await?;
     } else if pool_password.starts_with(SCRAM_SHA_256) {
@@ -395,6 +415,18 @@ where
     Ok((transaction_mode, server_parameters, operator_managed_keys))
 }
 
+async fn pam_password_response<S: AsyncReadExt + Unpin, T: AsyncWriteExt + Unpin>(
+    read: &mut S,
+    write: &mut T,
+    password_response: Option<Vec<u8>>,
+) -> Result<Vec<u8>, Error> {
+    if let Some(response) = password_response {
+        return Ok(response);
+    }
+    plain_password_challenge(write).await?;
+    read_password(read).await
+}
+
 /// Authenticate a user with PAM
 async fn authenticate_with_pam<S, T>(
     read: &mut S,
@@ -403,15 +435,15 @@ async fn authenticate_with_pam<S, T>(
     username_from_parameters: &str,
     pool_name: &str,
     client_addr: &str,
+    password_response: Option<Vec<u8>>,
 ) -> Result<(), Error>
 where
     S: AsyncReadExt + Unpin,
     T: AsyncWriteExt + Unpin,
 {
     // pam auth.
-    plain_password_challenge(write).await?;
-    let password_response = read_password(read).await?;
-    let password_response = match vec_to_string(password_response) {
+    let pam_password_response = pam_password_response(read, write, password_response).await?;
+    let pam_password_response = match vec_to_string(pam_password_response) {
         Ok(p) => p,
         Err(err) => {
             error!("[{username_from_parameters}@{pool_name}] PAM: failed to read password from {client_addr}: {err}");
@@ -428,7 +460,7 @@ where
     match pam_auth(
         service.as_str(),
         username_from_parameters,
-        password_response.as_str(),
+        pam_password_response.as_str(),
     ) {
         Ok(_) => (),
         Err(err) => {

@@ -166,6 +166,9 @@ texts:
   talos_username:
     en: 'Client username for Talos (default "talos"). Use "*" for all pool users allowed by MD5 or SCRAM rules.'
     ru: 'Имя пользователя Talos (по умолчанию "talos"). Укажите "*" для всех пользователей пулов, которым разрешены MD5 или SCRAM.'
+  talos_allow_auth_fallback:
+    en: 'allow authentication fallback to PAM'
+    ru: 'разрешить переход к аутентификации через PAM'
   talos_keys:
     en: "List of public key files for Talos authentication."
     ru: "Список файлов публичных ключей для аутентификации Talos."

@@ -275,6 +275,10 @@ fn get_key_from_token(access_token: &str) -> Result<String, Error> {
     Ok(kid_data.kid)
 }
 
+// verification fail, fallback should be allowed
+// no keys, fallback should NOT be allowed
+// expired token, fallback should NOT be allowed
+// authozation failure, fallback should NOT be allowed
 async fn extract_talos_token_with_key(
     databases: Vec<String>,
     key: String,

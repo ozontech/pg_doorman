@@ -9,6 +9,8 @@ use crate::errors::Error;
 pub struct Talos {
     #[serde(default = "Talos::default_username")]
     pub username: String,
+    #[serde(default)]
+    pub allow_auth_fallback: bool,
     pub keys: Vec<String>,
     pub databases: Vec<String>,
 }
@@ -23,6 +25,7 @@ impl Talos {
     pub fn empty() -> Self {
         Self {
             username: Self::default_username(),
+            allow_auth_fallback: false,
             keys: vec![],
             databases: vec![],
         }
@@ -33,9 +36,9 @@ impl Talos {
     }
 
     /// Keep wildcard matching out of the admin console's password exchange.
-    pub(crate) fn matches_username(&self, client_username: &str, admin: bool) -> bool {
+    pub(crate) fn matches_username(&self, client_username: &str) -> bool {
         match self.username.as_str() {
-            "*" => !admin,
+            "*" => true,
             talos_username => talos_username == client_username,
         }
     }
@@ -60,16 +63,19 @@ mod tests {
     fn username_defaults_to_talos() {
         let legacy: Talos = serde_yaml::from_str("keys: []\ndatabases: []").unwrap();
         assert_eq!(legacy.username, "talos");
+        assert!(!legacy.allow_auth_fallback);
         assert!(legacy.is_empty());
     }
 
     #[test]
-    fn wildcard_matches_all_pool_users_but_skips_admin_databases() {
-        for cfg in ["username: '*'\nkeys: []\ndatabases: []", "username: \"*\"\nkeys: []\ndatabases: []"] {
+    fn wildcard_matches_all_pool_users() {
+        for cfg in [
+            "username: '*'\nkeys: []\ndatabases: []",
+            "username: \"*\"\nkeys: []\ndatabases: []",
+        ] {
             let talos: Talos = serde_yaml::from_str(cfg).unwrap();
-            assert!(talos.matches_username("alice", false));
-            assert!(talos.matches_username("talos", false));
-            assert!(!talos.matches_username("alice", true));
+            assert!(talos.matches_username("alice"));
+            assert!(talos.matches_username("talos"));
         }
     }
 
@@ -79,14 +85,18 @@ mod tests {
             username: "app*".to_owned(),
             ..Talos::default()
         };
-        assert!(talos.matches_username("app*", false));
-        assert!(!talos.matches_username("app1", false));
+        assert!(talos.matches_username("app*"));
+        assert!(!talos.matches_username("app1"));
     }
 
     #[test]
     fn custom_username_survives_serialization() {
-        let custom: Talos = toml::from_str("username = 'sso'\nkeys = []\ndatabases = []").unwrap();
+        let custom: Talos = toml::from_str(
+            "username = 'sso'\nallow_auth_fallback = true\nkeys = []\ndatabases = []",
+        )
+        .unwrap();
         assert_eq!(custom.username, "sso");
+        assert!(custom.allow_auth_fallback);
         assert!(!custom.is_empty());
         let yaml = serde_yaml::to_string(&custom).unwrap();
         assert_eq!(serde_yaml::from_str::<Talos>(&yaml).unwrap(), custom);

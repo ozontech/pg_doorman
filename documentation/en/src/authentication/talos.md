@@ -10,7 +10,7 @@ If you operate inside Ozon's Talos identity stack, this is the integration. Outs
 2. PgDoorman reads the `kid` field from the JWT header and looks up the matching public key in `talos.keys`.
 3. The token is verified (RS256, `exp`, `nbf`).
 4. PgDoorman walks `resource_access` keys, splits each on `:`, and matches the part **after the colon** against `talos.databases`. So a key like `"postgres.stg:billing"` matches the `billing` database. The roles from every matching entry are collected; the highest wins (`owner` > `read_write` > `read_only`).
-5. The connection is authenticated against a pool user named after the role: `owner`, `read_write`, or `read_only`. That user must exist in the pool with `server_username` and `server_password` configured.
+5. The connection is authenticated against a pool user named after the role: `owner`, `read_write`, or `read_only`. That user **must** exist in the pool.
 
 The client identity (`clientId` from the token) is preserved in `application_name` and audit logs.
 
@@ -23,6 +23,7 @@ general:
 
 talos:
   username: "talos"
+  allow_auth_fallback: false
   keys:
     - "/etc/pg_doorman/talos/keys/abc123.pem"
     - "/etc/pg_doorman/talos/keys/def456.pem"
@@ -81,7 +82,9 @@ A client connecting to `inventory` with this token lands in the `read_write` use
 
 Talos has highest priority. PgDoorman tries Talos first when the username matches `talos.username` and HBA allows MD5 or SCRAM for that user.
 
-Set `username: "*"` in the `talos` section to accept any client username for database pools. HBA still checks the original username. Every matching connection must supply a valid Talos JWT, with no password fallback. The wildcard skips the `pgdoorman` and `pgbouncer` admin databases.
+Set `username: "*"` in the `talos` section to accept any client username for database pools. HBA still checks the original username. The wildcard skips the `pgdoorman` and `pgbouncer` admin databases.
+
+By default, matching clients must supply a valid Talos token. If Talos authentication failed with `talos.allow_auth_fallback: true`, then fallback to another authentication methods will be performed (currently only [PAM](pam.md) is supported) if possible.
 
 See [Overview](overview.md#dispatch-order).
 
