@@ -2,8 +2,7 @@
 //!
 //! Like `tokio::io::split`, the lock covers a single poll, never an await.
 //! Reads are buffered. Writes go directly to the transport so partial writes
-//! reset the write idle timeout. Idle checks and best-effort Terminate can
-//! still access the transport directly.
+//! reset the write idle timeout. Idle checks share the buffered reader.
 
 use std::future::poll_fn;
 use std::future::Future;
@@ -15,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 
 use crate::errors::Error;
 
@@ -165,9 +164,16 @@ impl<S: AsyncRead + AsyncWrite> BackendStream<S> {
     }
 }
 
-impl BackendStream {
-    pub(crate) async fn readable(&self) -> io::Result<()> {
-        poll_fn(|cx| self.with_inner(|stream| stream.poll_read_ready(cx))).await
+impl<S: AsyncRead + Unpin> BackendStream<S> {
+    /// Wait for application data, EOF or an error without consuming any bytes.
+    /// Raw socket readiness can be stale or refer only to TLS control records.
+    /// Poll the buffered reader with the task's waker so TLS can make progress.
+    pub(crate) async fn readable(&self) {
+        poll_fn(|cx| {
+            let mut reader = self.inner.lock();
+            Pin::new(&mut *reader).poll_fill_buf(cx).map(|_| ())
+        })
+        .await
     }
 }
 
@@ -225,6 +231,24 @@ mod tests {
     use tokio::time::{timeout, Instant};
 
     use super::*;
+
+    #[tokio::test]
+    async fn idle_check_preserves_buffered_bytes_and_detects_eof() {
+        let (transport, mut peer) = tokio::io::duplex(16);
+        let mut stream = BackendStream::new(BufReader::new(transport));
+        peer.write_all(b"EF").await.unwrap();
+        stream.readable().await;
+        assert_eq!(stream.read_u8().await.unwrap(), b'E');
+        // The second byte is already buffered, with no new socket event.
+        timeout(Duration::from_secs(1), stream.readable())
+            .await
+            .unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'F');
+        drop(peer);
+        timeout(Duration::from_secs(1), stream.readable())
+            .await
+            .unwrap();
+    }
 
     async fn exchange(concurrent: bool) {
         let (transport, mut peer) = tokio::io::duplex(64);
