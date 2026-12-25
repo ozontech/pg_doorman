@@ -308,6 +308,12 @@ where
             password_response,
         )
         .await?;
+    } else if password_response.is_some() {
+        // talos_auth has failed and pam is unavailable, fallback is impossible, reject connection
+        wrong_password(write, username_from_parameters).await?;
+        return Err(Error::AuthError(
+            "Talos authentication failed and there is no PAM auth to fallback to".into(),
+        ));
     } else if pool_password.starts_with(SCRAM_SHA_256) {
         let client_key = authenticate_with_scram(
             read,
