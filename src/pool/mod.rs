@@ -1231,7 +1231,7 @@ pub fn pool_exists(db: &str, user: &str) -> bool {
     (*(*POOLS.load())).contains_key(&PoolIdentifier::new(db, user))
 }
 
-/// Returns true if the statis pool identified by `(db, user)` is registered.
+/// Returns true if the static pool identified by `(db, user)` is registered.
 ///
 /// Use this for routing checks that only need presence, not the pool clone.
 pub fn static_pool_exists(db: &str, user: &str) -> bool {
