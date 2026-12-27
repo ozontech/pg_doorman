@@ -20,6 +20,8 @@ Talos — схема аутентификации на основе JWT, раз�
 general:
   host: "0.0.0.0"
   port: 6432
+  admin_username: "admin"
+  admin_password: "admin-password"
 
 talos:
   username: "talos"
@@ -38,18 +40,22 @@ pools:
     pool_mode: "transaction"
     users:
       - username: "owner"
+        password: ""
         server_username: "billing_owner"
         server_password: "md5..."
         pool_size: 20
       - username: "read_write"
+        password: ""
         server_username: "billing_app"
         server_password: "md5..."
         pool_size: 40
       - username: "read_only"
+        password: ""
         server_username: "billing_ro"
         server_password: "md5..."
         pool_size: 60
       - username: "analyst"
+        password: ""
         server_username: "billing_analyst"
         server_password: "md5..."
         pool_size: 10
