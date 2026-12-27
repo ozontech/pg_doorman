@@ -1,5 +1,4 @@
 use crate::errors::Error;
-use base64::prelude::*;
 use jwt::{Header, PKeyWithDigest, RegisteredClaims, SignWithKey, Token, VerifyWithKey};
 use once_cell::sync::Lazy;
 use openssl::hash::MessageDigest;
@@ -14,13 +13,21 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
-pub async fn extract_talos_token(
-    access_token: String,
-    databases: Vec<String>,
-) -> Result<TalosParsedToken, Error> {
-    let key = get_key_from_token(&access_token)?;
-    extract_talos_token_with_key(databases, key, access_token).await
+#[derive(Debug)]
+pub enum ExtractTalosTokenResult {
+    ValidToken(TalosParsedToken),
+    // Not even looks like jwt token.
+    NotToken(Error),
+    /// jwt token, but "kid" field in header is missing or empty, so cannot be verified
+    NoKid(Error),
+    /// jwt token, but we have no key to verify it with
+    NoSuchKey(Error),
+    /// jwt token, but verification failed
+    VerifyFail(Error),
+    /// The verified token, but failed claim or role check.
+    AuthorizeFail(Error),
 }
+
 pub static TALOS_KEYS: Lazy<RwLock<HashMap<String, PKeyWithDigest<Public>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
@@ -192,6 +199,7 @@ struct TalosClaims {
     resource_access: HashMap<String, TalosClaimsRoles>,
 }
 
+#[derive(Debug)]
 pub struct TalosParsedToken {
     pub role: Role,
     pub client_id: String,
@@ -226,7 +234,7 @@ impl TalosClaims {
             }
             None => {
                 return Err(Error::JWTValidate(
-                    "Token missing required expiration claim".to_string(),
+                    "Token missing required expiration claim".into(),
                 ));
             }
         }
@@ -235,69 +243,73 @@ impl TalosClaims {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-struct KidFromJSON {
-    #[serde(rename = "kid")]
-    kid: String,
-}
 /// Extracts the key identifier from the JWT header.
-fn get_key_from_token(access_token: &str) -> Result<String, Error> {
-    let header_part = access_token.split('.').next().ok_or_else(|| {
-        Error::JWTValidate("JWT token must contain at least one dot separator".to_string())
-    })?;
-
-    // JWT использует URL-safe Base64 кодирование без padding
-    // Преобразуем URL-safe символы в стандартные Base64 символы
-    let base64_header = header_part.replace('-', "+").replace('_', "/");
-
-    // Декодируем Base64 заголовок в байты
-    let decoded_bytes = BASE64_STANDARD_NO_PAD
-        .decode(&base64_header)
-        .map_err(|err| {
-            Error::JWTValidate(format!("Failed to decode JWT header as Base64: {err}"))
-        })?;
-
-    // Преобразуем байты в UTF-8 строку
-    let header_json = String::from_utf8(decoded_bytes)
-        .map_err(|err| Error::JWTValidate(format!("JWT header contains invalid UTF-8: {err}")))?;
-
-    // Парсим JSON заголовок и извлекаем поле "kid"
-    let kid_data: KidFromJSON = serde_json::from_str(&header_json)
-        .map_err(|err| Error::JWTValidate(format!("Failed to parse JWT header JSON: {err}")))?;
-
-    // Проверяем, что kid не пустой
-    if kid_data.kid.is_empty() {
-        return Err(Error::JWTValidate(
-            "JWT header contains empty 'kid' field".to_string(),
-        ));
+fn get_key_from_token(header: &Header) -> Result<&str, Error> {
+    let Some(key) = header.key_id.as_ref() else {
+        return Err(Error::JWTValidate("JWT header is missing 'kid' field".into()));
+    };
+    if key.is_empty() {
+        return Err(Error::JWTValidate("JWT header contains empty 'kid' field".into()));
     }
-
-    Ok(kid_data.kid)
+    Ok(key)
 }
 
-// verification fail, fallback should be allowed
-// no keys, fallback should NOT be allowed
-// expired token, fallback should NOT be allowed
-// authozation failure, fallback should NOT be allowed
-async fn extract_talos_token_with_key(
-    databases: Vec<String>,
-    key: String,
-    access_token: String,
-) -> Result<TalosParsedToken, Error> {
-    let read_guard = TALOS_KEYS.read().await;
+pub async fn extract_talos_token(
+    access_token: &str,
+    databases: &[String],
+) -> ExtractTalosTokenResult {
 
-    let pub_key = read_guard.get(&key).ok_or_else(|| Error::JWTPubKey(format!(
-            "Talos public key '{key}' not found in loaded keys. Make sure the key is loaded before token validation."
-        ))
-    )?;
+    // parse token
+    let unverified_token: Token<Header, _, _> =
+    match Token::parse_unverified(access_token) {
+        Ok(t) => t,
+        Err(err) => {
+            return ExtractTalosTokenResult::NotToken(Error::JWTValidate(format!(
+                "Failed to parse password as JWT token: {err}"
+            )));
+        }
+    };
 
-    let token: Token<Header, TalosClaims, _> = VerifyWithKey::verify_with_key(access_token.as_str(), pub_key)
-        .map_err(|err| Error::JWTValidate(format!(
-                "Failed to verify JWT token signature with key '{key}': {err}. This could indicate an invalid token, wrong key, or token tampering."
-            ))
-        )?;
+    // get kid from token
+    let key = match get_key_from_token(unverified_token.header()) {
+        Ok(key) => key,
+        Err(err) => return ExtractTalosTokenResult::NoKid(err),
+    };
 
+    // get key to verify token with
+    let keys = TALOS_KEYS.read().await;
+    let Some((key, pub_key)) = keys.get_key_value(key) else {
+        return ExtractTalosTokenResult::NoSuchKey(
+            Error::JWTPubKey(format!(
+                "Talos public key '{key}' not found in loaded keys. Make sure the key is loaded before token validation."
+        )));
+    };
+
+    // verify
+    let token: Token<Header, TalosClaims, _> =
+        match unverified_token.verify_with_key(pub_key) {
+            Ok(token) => token,
+            Err(err) => {
+                return ExtractTalosTokenResult::VerifyFail(
+                    Error::JWTValidate(format!(
+                        "Failed to verify JWT token with key '{key}': {err}"
+                )));
+            }
+        };
+    drop(keys);
+
+    // authorize
     let (_, claim) = token.into();
+    match authorize_talos_claims(claim, databases) {
+        Ok(parsed) => ExtractTalosTokenResult::ValidToken(parsed),
+        Err(err) => ExtractTalosTokenResult::AuthorizeFail(err),
+    }
+}
+
+fn authorize_talos_claims(
+    claim: TalosClaims,
+    databases: &[String],
+) -> Result<TalosParsedToken, Error> {
     claim.validate()?;
 
     let mut string_roles = vec![];
@@ -328,6 +340,7 @@ async fn extract_talos_token_with_key(
 async fn sign_with_jwt_priv_key(
     claims: TalosClaims,
     key_filename: String,
+    key_id: String,
 ) -> Result<String, Error> {
     let priv_key_data =
         fs::read_to_string(&key_filename).map_err(|err| Error::JWTPrivKey(err.to_string()))?;
@@ -343,8 +356,14 @@ async fn sign_with_jwt_priv_key(
         key: priv_key,
     };
 
-    claims
+    let header = Header {
+        algorithm: jwt::AlgorithmType::Rs256,
+        key_id: Some(key_id),
+        ..Default::default()
+    };
+    Token::new(header, claims)
         .sign_with_key(&rs256_priv_key)
+        .map(|token| token.as_str().to_owned())
         .map_err(|err| Error::JWTPrivKey(err.to_string()))
 }
 
@@ -353,6 +372,8 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+    use jwt::{Header, RegisteredClaims};
+    use base64::prelude::*;
 
     // Helper function to generate temporary RSA key pair
     fn generate_temp_rsa_keys() -> (NamedTempFile, NamedTempFile) {
@@ -374,27 +395,33 @@ mod tests {
         (private_file, public_file)
     }
 
-    #[tokio::test]
-    async fn test_key() {
-        let str = get_key_from_token(
-            "eyJhbGciOiJSUzI1NiIsImtpZCI6IkJBb3JkTTktOXhIeERKZ1V5NUtMY2pCNWJMa3hpN1hNIiwidHlwIjoiSldUIn0.eyJhY3IiOjEs"
-        ).unwrap();
-        assert_eq!(str, "BAordM9-9xHxDJgUy5KLcjB5bLkxi7XM")
+    #[test]
+    fn test_key() {
+        let header = Header {
+            key_id: Some("test-key".into()),
+            ..Default::default()
+        };
+        assert_eq!(get_key_from_token(&header).unwrap(), "test-key");
     }
 
-    #[tokio::test]
-    async fn test_key_invalid_format() {
-        // Test with a token that doesn't contain dots
-        let result = get_key_from_token("invalid_token_format");
-        assert!(result.is_err());
-
-        // Test with empty token
-        let result = get_key_from_token("");
-        assert!(result.is_err());
+    #[test]
+    fn test_key_missing() {
+        let header = Header::default();
+        assert!(get_key_from_token(&header).is_err());
     }
 
-    #[tokio::test]
-    async fn test_max_role() {
+    #[test]
+    fn test_key_empty() {
+        let header = Header {
+            key_id: Some(String::new()),
+            ..Default::default()
+        };
+
+        assert!(get_key_from_token(&header).is_err());
+    }
+
+    #[test]
+    fn test_max_role() {
         assert_eq!(
             get_max_role(vec![
                 "owner".to_string(),
@@ -406,30 +433,30 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn test_max_role_empty() {
+    #[test]
+    fn test_max_role_empty() {
         // Test with empty roles vector
         let result = get_max_role(vec![]);
         assert!(result.is_err());
     }
 
-    #[tokio::test]
-    async fn test_max_role_invalid() {
+    #[test]
+    fn test_max_role_invalid() {
         // Test with invalid role
         let result = get_max_role(vec!["invalid_role".to_string()]);
         assert!(result.is_err());
     }
 
-    #[tokio::test]
-    async fn test_talos_role_to_string() {
+    #[test]
+    fn test_talos_role_to_string() {
         // Test all role conversions
         assert_eq!(talos_role_to_string(Role::Owner), "owner");
         assert_eq!(talos_role_to_string(Role::ReadWrite), "read_write");
         assert_eq!(talos_role_to_string(Role::ReadOnly), "read_only");
     }
 
-    #[tokio::test]
-    async fn test_claims_validate() {
+    #[test]
+    fn test_claims_validate() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -494,12 +521,6 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Clear any existing keys
-        {
-            let mut guard_write = TALOS_KEYS.write().await;
-            guard_write.clear();
-        }
-
         // Test loading a valid public key
         let result = load_talos_pub_key(public_path.clone()).await;
         assert!(result.is_ok());
@@ -508,7 +529,6 @@ mod tests {
         {
             let guard_read = TALOS_KEYS.read().await;
             assert!(guard_read.contains_key(&key_name));
-            assert_eq!(guard_read.len(), 1);
         }
 
         // Test loading a non-existent file
@@ -550,50 +570,203 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        claims.default_claims.expiration = Some(now + 2);
-        let token = match sign_with_jwt_priv_key(claims, private_path).await {
-            Ok(token) => token,
-            Err(err) => panic!("{err:?}"),
-        };
+        claims.default_claims.expiration = Some(now + 3600);
+        let token = sign_with_jwt_priv_key(claims, private_path.clone(), key_name.clone())
+            .await
+            .unwrap();
         load_talos_pub_key(public_path).await.unwrap();
-        let result = extract_talos_token_with_key(
-            vec!["database".to_string(), "database-1".to_string()],
-            key_name,
-            token,
+        let databases = vec!["database".to_string(), "database-1".to_string()];
+        let result = extract_talos_token(&token, &databases).await;
+        let ExtractTalosTokenResult::ValidToken(parsed) = result else {
+            panic!("Expected a valid token, got {result:?}");
+        };
+        assert_eq!(parsed.role, Role::Owner);
+        assert_eq!(parsed.client_id, "client-id");
+        assert_eq!(parsed.valid_until, now + 3600);
+
+        let unauthorized = extract_talos_token(&token, &vec!["other".into()]).await;
+        assert!(matches!(
+            unauthorized,
+            ExtractTalosTokenResult::AuthorizeFail(Error::AuthError(_))
+        ));
+
+        let (unsigned, _) = token.rsplit_once('.').unwrap();
+        let rejected = extract_talos_token(&format!("{unsigned}.AAAA"), &databases).await;
+        assert!(matches!(
+            rejected,
+            ExtractTalosTokenResult::VerifyFail(Error::JWTValidate(_))
+        ));
+
+        let expired = TalosClaims {
+            default_claims: RegisteredClaims {
+                expiration: Some(now - 1),
+                ..Default::default()
+            },
+            client_id: "client-id".into(),
+            resource_access: HashMap::new(),
+        };
+        let token = sign_with_jwt_priv_key(expired, private_path, key_name)
+            .await
+            .unwrap();
+        assert!(matches!(
+            extract_talos_token(&token, &databases).await,
+            ExtractTalosTokenResult::AuthorizeFail(Error::JWTValidate(_))
+        ));
+    }
+
+    fn billing_claims(roles: &[&str]) -> TalosClaims {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        TalosClaims {
+            default_claims: RegisteredClaims {
+                expiration: Some(now + 3600),
+                ..Default::default()
+            },
+            client_id: "billing-api".into(),
+            resource_access: HashMap::from([(
+                "postgres.stg:billing".into(),
+                TalosClaimsRoles {
+                    roles: roles.iter().map(|role| role.to_string()).collect(),
+                },
+            )]),
+        }
+    }
+
+    async fn extract_signed_billing_token(claims: TalosClaims) -> ExtractTalosTokenResult {
+        let (private, public) = generate_temp_rsa_keys();
+        extract_with_keys(claims, &private, &public).await
+    }
+
+    async fn extract_with_keys(
+        claims: TalosClaims,
+        private: &NamedTempFile,
+        public: &NamedTempFile,
+    ) -> ExtractTalosTokenResult {
+        let key_id = public.path().file_stem().unwrap().to_str().unwrap();
+        let token = sign_with_jwt_priv_key(
+            claims,
+            private.path().to_str().unwrap().into(),
+            key_id.into(),
         )
         .await
         .unwrap();
-        assert_eq!(result.role, Role::Owner);
-        assert_eq!(result.client_id, "client-id".to_string());
-        assert_ne!(result.valid_until, 0);
+        load_talos_pub_key(public.path().to_str().unwrap().into())
+            .await
+            .unwrap();
+        let result = extract_talos_token(&token, &["billing".into()]).await;
+        TALOS_KEYS.write().await.remove(key_id);
+        result
     }
 
     #[tokio::test]
-    async fn test_extract_talos_token() {
-        // Instead of generating a token, we'll use a pre-formatted token with a known kid
-        // This is the same token used in test_key which we know has a valid kid
-        let token = "eyJhbGciOiJSUzI1NiIsImtpZCI6IkJBb3JkTTktOXhIeERKZ1V5NUtMY2pCNWJMa3hpN1hNIiwidHlwIjoiSldUIn0.eyJhY3IiOjEs";
-
-        // Test with invalid token format
-        let result = extract_talos_token(token.to_string(), vec!["db1".to_string()]).await;
-        assert!(result.is_err(), "Expected error with incomplete token");
-
-        // Test with completely invalid token
-        let result =
-            extract_talos_token("invalid_token".to_string(), vec!["db1".to_string()]).await;
-        assert!(result.is_err(), "Expected error with invalid token");
+    async fn signed_billing_token_grants_the_requested_role() {
+        let result = extract_signed_billing_token(billing_claims(&["read_only"])).await;
+        assert!(matches!(
+            result,
+            ExtractTalosTokenResult::ValidToken(TalosParsedToken {
+                role: Role::ReadOnly,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
-    async fn test_extract_talos_token_with_key_invalid() {
-        // Test with invalid key
-        let result = extract_talos_token_with_key(
-            vec!["database".to_string()],
-            "non_existent_key".to_string(),
-            "valid_token_format".to_string(),
-        )
-        .await;
-        assert!(result.is_err());
+    async fn signed_token_with_future_not_before_fails_authorization() {
+        let mut claims = billing_claims(&["read_only"]);
+        claims.default_claims.not_before = Some(claims.default_claims.expiration.unwrap() - 1800);
+        let result = extract_signed_billing_token(claims).await;
+        assert!(matches!(
+            result,
+            ExtractTalosTokenResult::AuthorizeFail(Error::JWTValidate(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn signed_token_without_expiration_fails_authorization() {
+        let mut claims = billing_claims(&["read_only"]);
+        claims.default_claims.expiration = None;
+        let result = extract_signed_billing_token(claims).await;
+        assert!(matches!(
+            result,
+            ExtractTalosTokenResult::AuthorizeFail(Error::JWTValidate(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn token_signed_by_a_different_key_fails_verification() {
+        let (private, _) = generate_temp_rsa_keys();
+        let (_, public) = generate_temp_rsa_keys();
+        // The kid selects a loaded key, but the signer belongs to another pair.
+        let result = extract_with_keys(billing_claims(&["read_only"]), &private, &public).await;
+        assert!(matches!(
+            result,
+            ExtractTalosTokenResult::VerifyFail(Error::JWTValidate(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn signed_token_with_unsupported_role_fails_authorization() {
+        let result = extract_signed_billing_token(billing_claims(&["unsupported"])).await;
+        assert!(matches!(
+            result,
+            ExtractTalosTokenResult::AuthorizeFail(Error::AuthError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn valid_role_does_not_override_an_unsupported_role() {
+        let claims = billing_claims(&["owner", "unsupported"]);
+        let result = extract_signed_billing_token(claims).await;
+        assert!(matches!(
+            result,
+            ExtractTalosTokenResult::AuthorizeFail(Error::AuthError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_extract_talos_token_not_token() {
+        assert!(matches!(
+            extract_talos_token("invalid_token", &[]).await,
+            ExtractTalosTokenResult::NotToken(Error::JWTValidate(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_extract_talos_token_without_kid() {
+        let payload = BASE64_URL_SAFE_NO_PAD.encode(
+            r#"{"clientId":"test","resource_access":{}}"#
+        );
+
+        for header in [
+            r#"{"alg":"RS256"}"#,
+            r#"{"alg":"RS256","kid":""}"#,
+        ] {
+            let header = BASE64_URL_SAFE_NO_PAD.encode(header);
+            let token = format!("{header}.{payload}.AAAA");
+
+            assert!(matches!(
+                extract_talos_token(&token, &[]).await,
+                ExtractTalosTokenResult::NoKid(Error::JWTValidate(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_extract_talos_token_unknown_key() {
+        let header = BASE64_URL_SAFE_NO_PAD.encode(
+            r#"{"alg":"RS256","kid":"non_existent_key"}"#
+        );
+        let payload = BASE64_URL_SAFE_NO_PAD.encode(
+            r#"{"clientId":"test","resource_access":{}}"#
+        );
+        let token = format!("{header}.{payload}.AAAA");
+
+        assert!(matches!(
+            extract_talos_token(&token, &[]).await,
+            ExtractTalosTokenResult::NoSuchKey(Error::JWTPubKey(_))
+        ));
     }
 
     // --- resolve_talos_user + log_talos_routing tests ---
@@ -611,7 +784,7 @@ mod tests {
     #[test]
     fn resolve_personal_pool_wins() {
         let resolved = resolve_talos_user("billing_db", "billing-api", Role::Owner, |db, user| {
-            db == "billing_db" && user == "billing-api"
+            db == "billing_db" && matches!(user, "billing-api" | "srv-billing-api")
         });
         assert_eq!(resolved.source, TalosUserSource::Personal);
         assert_eq!(resolved.username, "billing-api");
@@ -638,15 +811,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_service_pool_from_prefixed_client_id_respects_max_role() {
+    fn full_client_id_service_pool_wins_over_parsed_service_name() {
         let resolved = resolve_talos_user(
             "billing_db",
             "s2i|test-service",
             Role::ReadWrite,
-            |db, user| db == "billing_db" && user == "srv-test-service",
+            |db, user| {
+                db == "billing_db" && matches!(user, "srv-s2i|test-service" | "srv-test-service")
+            },
         );
         assert_eq!(resolved.source, TalosUserSource::ServicePool);
-        assert_eq!(resolved.username, "srv-test-service");
+        assert_eq!(resolved.username, "srv-s2i|test-service");
     }
 
     #[test]

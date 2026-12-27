@@ -1,7 +1,6 @@
 use bytes::{Buf, BufMut, BytesMut};
-use log::{error, debug};
+use log::error;
 use std::ffi::CStr;
-use std::str;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{split, AsyncReadExt, BufReader, ReadHalf, WriteHalf};
@@ -10,7 +9,8 @@ use tokio::net::TcpStream;
 use crate::auth::authenticate_with_fallback;
 use crate::auth::hba::CheckResult;
 use crate::auth::talos::{
-    TalosParsedToken, extract_talos_token, log_talos_routing, resolve_talos_user,
+    extract_talos_token, log_talos_routing, resolve_talos_user, ExtractTalosTokenResult,
+    TalosParsedToken,
 };
 use crate::config::{check_hba, config_arc, get_config, Talos};
 use crate::errors::{ClientIdentifier, Error};
@@ -34,15 +34,12 @@ pub(crate) enum ClientConnectionType {
     CancelQuery,
 }
 
-struct InvalidTalosError{
-    code: String,
-    message: String,
-    text: String
-}
-
 enum ValidateTalosTokenResult {
     Valid(TalosParsedToken),
-    Invalid(InvalidTalosError)
+    Invalid(Error),
+    NotToken(Error),
+    Malformed,
+    NotUTF,
 }
 
 /// Handle the first message the client sends.
@@ -435,22 +432,51 @@ where
         }
 
         plain_password_challenge(write).await?;
-        let talos_token_response = read_password(read).await?;
-        let token = match Self::validate_talos_token(&talos_token_response, username, talos).await {
-            ValidateTalosTokenResult::Invalid(e) => {
+        let password = read_password(read).await?;
+        let token = match Self::validate_talos_token(&password, talos).await {
+            ValidateTalosTokenResult::Malformed => {
+                error_response_terminal(
+                    write,
+                    "Invalid Talos token format. Token must be a nonempty null-terminated string.",
+                    "28P01").await?;
+                return Err(Error::AuthError(
+                    format!("Failed to convert Talos token to string for user: {username}. Token must be null-terminated.")));
+            }
+            // not UTF, fallback is possible
+            ValidateTalosTokenResult::NotUTF => {
                 if talos.allow_auth_fallback {
-                    // TODO: add metrics
-                    debug!("talos auth failed, doing fallback: {}", e.text);
-                    return Ok(Some(talos_token_response))
+                    return Ok(Some(password));
                 }
                 error_response_terminal(
                     write,
-                    &e.message,
-                    &e.code,
-                ).await?;
-                return Err(Error::AuthError(e.text));
+                    "Invalid Talos token format. Token must be valid UTF-8 text.",
+                    "28P01").await?;
+                return Err(Error::AuthError(
+                    format!("Failed to parse Talos token as UTF-8 for user: {username}")));
             }
-            ValidateTalosTokenResult::Valid(token) => token
+            // not a token
+            ValidateTalosTokenResult::NotToken(e) => {
+                if talos.allow_auth_fallback {
+                    return Ok(Some(password));
+                }
+                error_response_terminal(
+                    write,
+                    "Invalid Talos token.",
+                    "28P01").await?;
+                return Err(Error::AuthError(
+                    format!("Invalid Talos token from user {username}: {e:?}")));
+            }
+            // invalid token
+            ValidateTalosTokenResult::Invalid(e) => {
+                error_response_terminal(
+                    write,
+                    "Talos authentication failed",
+                    "28000").await?;
+                return Err(Error::AuthError(
+                    format!("Talos authentication failed for {username}: {e:?}")));
+            }
+            // valid token
+            ValidateTalosTokenResult::Valid(token) => token,
         };
 
         let resolved = resolve_talos_user(
@@ -471,46 +497,35 @@ where
         Ok(None)
     }
 
-    async fn validate_talos_token(talos_token_response: &[u8], username: &str, talos: &Talos) -> ValidateTalosTokenResult {
-        let talos_token_with_nul = match str::from_utf8(talos_token_response) {
-            Ok(token) => token,
-            Err(_) => {
-                return ValidateTalosTokenResult::Invalid(InvalidTalosError{
-                    code: "3D000".to_string(),
-                    message: "Invalid Talos token format. Token must be valid UTF-8 text.".to_string(),
-                    text: format!("Failed to parse Talos token as UTF-8 for user: {username}")});
-            }
+    async fn validate_talos_token(
+        talos_token_response: &[u8],
+        talos: &Talos,
+    ) -> ValidateTalosTokenResult {
+        use ExtractTalosTokenResult::*;
+
+        // response sanity
+        let Ok(token) = CStr::from_bytes_with_nul(talos_token_response) else {
+            return ValidateTalosTokenResult::Malformed;
+        };
+        if token.is_empty() {
+            return ValidateTalosTokenResult::Malformed;
+        }
+        let Ok(talos_token) = token.to_str() else {
+            return ValidateTalosTokenResult::NotUTF;
         };
 
-        let talos_token = match CStr::from_bytes_with_nul(talos_token_with_nul.as_ref()) {
-            Ok(token) => match token.to_str() {
-                Ok(s) => s,
-                Err(_) => {
-                    return ValidateTalosTokenResult::Invalid(InvalidTalosError{
-                        code: "28000".to_string(),
-                        message: "Invalid Talos token: contains non-UTF-8 bytes.".to_string(),
-                        text: "Talos token contains non-UTF-8 bytes".to_string()});
-                }
-            },
-            Err(_) => {
-                return ValidateTalosTokenResult::Invalid(InvalidTalosError{
-                    code: "3D000".to_string(),
-                    message: "Invalid Talos token format. Token must be a null-terminated string.".to_string(),
-                    text: format!("Failed to convert Talos token to string for user: {username}. Token must be null-terminated.")});
+        match extract_talos_token(talos_token, &talos.databases).await {
+            // valid token
+            ValidToken(token) => ValidateTalosTokenResult::Valid(token),
+            // not a token
+            NotToken(err) => {
+                ValidateTalosTokenResult::NotToken(err)
             }
-        };
-
-        let talos_databases = talos.databases.clone();
-        let token = match extract_talos_token(talos_token.to_owned(), talos_databases).await {
-            Ok(token) => token,
-            Err(err) => {
-                return ValidateTalosTokenResult::Invalid(InvalidTalosError{
-                    code: "3D000".to_string(),
-                    message: format!("Invalid Talos token: {err:?}"),
-                    text: format!("Invalid Talos token: {err:?}")});
+            // invalid token
+            NoKid(err) | NoSuchKey(err) | VerifyFail(err) | AuthorizeFail(err) => {
+                ValidateTalosTokenResult::Invalid(err)
             }
-        };
-        ValidateTalosTokenResult::Valid(token)
+        }
     }
 
     /// Handle cancel request.
@@ -559,6 +574,7 @@ where
 #[cfg(test)]
 mod talos_tests {
     use super::*;
+    use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
 
     #[tokio::test]
     async fn fallback_returns_the_only_password_response_without_sending_fatal() {
@@ -587,6 +603,93 @@ mod talos_tests {
             assert!(!client.is_talos);
             assert_eq!(client.username, "alice");
             assert_eq!(client.application_name, "app");
+        }
+    }
+
+    #[tokio::test]
+    async fn unparseable_credentials_are_returned_only_when_fallback_is_enabled() {
+        let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","kid":"missing"}"#);
+        let missing_claims = format!("{header}.e30.AAAA\0");
+        for (case, body) in [
+            ("one dot", b"pass.word\0".as_slice()),
+            ("multiple dots", b"my.secret.password\0"),
+            ("malformed token", b"bad.header.signature\0"),
+            ("truncated token", b"eyJraWQiOiJtaXNzaW5nIn0.e30\0"),
+            ("missing Talos claims", missing_claims.as_bytes()),
+        ] {
+            let mut packet = vec![b'p'];
+            packet.extend_from_slice(&(4 + body.len() as i32).to_be_bytes());
+            packet.extend_from_slice(body);
+            for enabled in [false, true] {
+                let talos = Talos {
+                    username: "*".into(),
+                    allow_auth_fallback: enabled,
+                    ..Talos::default()
+                };
+                let mut client = ClientIdentifier::new("app", "alice", "billing", "localhost");
+                client.hba_scram = CheckResult::Allow;
+                let mut read = packet.as_slice();
+                let mut write = Vec::new();
+                let result = Client::try_authenticate_talos(
+                    &mut read,
+                    &mut write,
+                    &mut client,
+                    false,
+                    &talos,
+                )
+                .await;
+                assert!(read.is_empty(), "{case}");
+                assert!(!client.is_talos, "{case}");
+                assert_eq!(&write[..9], b"R\0\0\0\x08\0\0\0\x03", "{case}");
+                if enabled {
+                    assert_eq!(result.unwrap().as_deref(), Some(body), "{case}");
+                    assert_eq!(write.len(), 9, "{case}");
+                } else {
+                    assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
+                    assert_eq!(write.get(9), Some(&b'E'), "{case}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_rejects_key_errors_and_invalid_password_messages() {
+        let talos = Talos {
+            username: "*".into(),
+            allow_auth_fallback: true,
+            ..Talos::default()
+        };
+        let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","kid":"missing"}"#);
+        let claims = BASE64_URL_SAFE_NO_PAD.encode(r#"{"clientId":"test","resource_access":{}}"#);
+        let unknown_key = format!("{header}.{claims}.AAAA\0");
+        let no_kid = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+        let missing_key_id = format!("{no_kid}.{claims}.AAAA\0");
+        assert!(matches!(
+            Client::<&[u8], Vec<u8>>::validate_talos_token(unknown_key.as_bytes(), &talos).await,
+            ValidateTalosTokenResult::Invalid(Error::JWTPubKey(_))
+        ));
+
+        for (case, body) in [
+            ("unknown key", unknown_key.as_bytes()),
+            ("missing kid", missing_key_id.as_bytes()),
+            ("missing NUL", b"secret"),
+            ("embedded NUL", b"secret\0extra\0"),
+            ("empty password", b"\0"),
+        ] {
+            let mut client = ClientIdentifier::new("app", "alice", "billing", "localhost");
+            client.hba_scram = CheckResult::Allow;
+            let mut packet = vec![b'p'];
+            packet.extend_from_slice(&(4 + body.len() as i32).to_be_bytes());
+            packet.extend_from_slice(body);
+            let mut read = packet.as_slice();
+            let mut write = Vec::new();
+            let result =
+                Client::try_authenticate_talos(&mut read, &mut write, &mut client, false, &talos)
+                    .await;
+            assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
+            assert_eq!(&write[..9], b"R\0\0\0\x08\0\0\0\x03", "{case}");
+            assert_eq!(write.get(9), Some(&b'E'), "{case}");
+            assert!(!client.is_talos);
         }
     }
 
