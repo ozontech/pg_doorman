@@ -1,6 +1,7 @@
+use crate::extended::helpers::{get_session, parse_datarow_fields};
 use crate::pg_connection::PgConnection;
 use crate::world::DoormanWorld;
-use cucumber::{given, when};
+use cucumber::{given, then, when};
 use jwt::{Header, PKeyWithDigest, SignWithKey, Token};
 use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
@@ -42,6 +43,18 @@ pub async fn generate_keypair(world: &mut DoormanWorld, name: String, kid: Strin
     world.talos_priv_keys.push(priv_file);
 }
 
+#[given(expr = "the next Talos token is issued by {string}")]
+async fn talos_issuer(world: &mut DoormanWorld, issuer: String) {
+    world.vars.insert("TALOS_NEXT_ISSUER".into(), issuer);
+}
+
+#[given(expr = "the next Talos session supplies application_name {string}")]
+async fn talos_application_name(world: &mut DoormanWorld, name: String) {
+    world
+        .vars
+        .insert("TALOS_NEXT_APPLICATION_NAME".into(), name);
+}
+
 /// Opens a `user=talos` session with a freshly signed JWT.
 /// Any auth error fails the step.
 #[when(
@@ -67,7 +80,15 @@ pub async fn open_talos_session(
         .expect("kid not stored")
         .clone();
 
-    let token = build_talos_jwt(&client_id, &role, &database, &priv_path, &kid);
+    let issuer = world.vars.remove("TALOS_NEXT_ISSUER");
+    let token = build_talos_jwt(
+        &client_id,
+        &role,
+        &database,
+        &priv_path,
+        &kid,
+        issuer.as_deref(),
+    );
 
     let doorman_port = world.doorman_port.expect("pg_doorman not started");
     let addr = format!("127.0.0.1:{doorman_port}");
@@ -75,7 +96,9 @@ pub async fn open_talos_session(
     let mut conn = PgConnection::connect(&addr)
         .await
         .expect("failed to connect to pg_doorman");
-    conn.send_startup("talos", &database)
+    let app_name = world.vars.remove("TALOS_NEXT_APPLICATION_NAME");
+    let extra = app_name.as_deref().map(|name| ("application_name", name));
+    conn.send_startup_with_params("talos", &database, extra.as_slice())
         .await
         .expect("failed to send startup");
     conn.authenticate("talos", &token)
@@ -83,6 +106,38 @@ pub async fn open_talos_session(
         .expect("Talos authentication failed");
 
     world.named_sessions.insert(session_name, conn);
+}
+
+#[then(
+    expr = "pg_stat_activity shows application_name {string} for session {string} on shared backend {string}"
+)]
+async fn check_talos_activity(
+    world: &mut DoormanWorld,
+    expected: String,
+    session: String,
+    backend: String,
+) {
+    let conn = get_session(&mut world.named_sessions, &session);
+    // Read both fields in one checkout so a replacement backend cannot mask a leak.
+    conn.send_simple_query(
+        "SELECT pid, application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+    )
+    .await
+    .unwrap();
+    let messages = conn.read_all_messages_until_ready().await.unwrap();
+    let mut rows = messages.iter().filter(|(kind, _)| *kind == 'D');
+    let (_, row) = rows
+        .next()
+        .unwrap_or_else(|| panic!("no activity row: {messages:?}"));
+    assert!(rows.next().is_none());
+    let fields = parse_datarow_fields(row);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[1], expected, "session {session}");
+    let pid = world
+        .vars
+        .entry(format!("TALOS_BACKEND_{backend}"))
+        .or_insert_with(|| fields[0].clone());
+    assert_eq!(*pid, fields[0], "session {session} used another backend");
 }
 
 #[derive(Serialize)]
@@ -96,6 +151,8 @@ struct BddTalosClaims<'a> {
     nbf: u64,
     #[serde(rename = "clientId")]
     client_id: &'a str,
+    #[serde(rename = "issuedByUser", skip_serializing_if = "Option::is_none")]
+    issuer: Option<&'a str>,
     resource_access: HashMap<String, BddTalosRoles<'a>>,
 }
 
@@ -105,6 +162,7 @@ fn build_talos_jwt(
     database: &str,
     priv_path: &str,
     kid: &str,
+    issuer: Option<&str>,
 ) -> String {
     let priv_pem = std::fs::read_to_string(priv_path).expect("read priv");
     let rsa = Rsa::private_key_from_pem(priv_pem.as_bytes()).expect("rsa from pem");
@@ -136,6 +194,7 @@ fn build_talos_jwt(
         exp: now + 60,
         nbf: now.saturating_sub(5),
         client_id,
+        issuer,
         resource_access,
     };
 

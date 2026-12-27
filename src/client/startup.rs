@@ -41,6 +41,11 @@ enum ValidateTalosTokenResult {
     Malformed,
     NotUTF,
 }
+enum TalosAuth {
+    Skipped,
+    Fallback(Vec<u8>),
+    Authenticated { user_issued: bool },
+}
 
 /// Handle the first message the client sends.
 pub(crate) async fn get_startup<S>(
@@ -271,7 +276,7 @@ where
             return Err(Error::ShuttingDown);
         }
 
-        let password_response = Self::try_authenticate_talos(
+        let talos_result = Self::try_authenticate_talos(
             &mut read,
             &mut write,
             &mut client_identifier,
@@ -279,6 +284,11 @@ where
             &config_arc().talos,
         )
         .await?;
+        let (password_response, use_app_name_from_talos_token) = match talos_result {
+            TalosAuth::Skipped => (None, false),
+            TalosAuth::Fallback(password) => (Some(password), false),
+            TalosAuth::Authenticated { user_issued } => (None, user_issued),
+        };
 
         // Final HBA decision: if neither md5 nor scram is explicitly allowed or trusted,
         // the connection is not permitted by HBA. `Deny` indicates explicit `reject` rule,
@@ -346,6 +356,15 @@ where
             }
             let _ = server_parameters.set_param(key.clone(), value.clone(), true);
         }
+
+        // A verified Talos issuer overrides the application's name supplied by the client
+        if use_app_name_from_talos_token
+            && !auth_outcome.operator_managed_keys.as_ref().is_some_and(
+                |keys| keys.contains("application_name"))
+        {
+            server_parameters.set_param("application_name", &client_identifier.application_name, true);
+        }
+
         let mut buf = BytesMut::new();
         {
             let mut auth_ok = BytesMut::with_capacity(9);
@@ -415,20 +434,20 @@ where
         client_identifier: &mut ClientIdentifier,
         admin: bool,
         talos: &Talos,
-    ) -> Result<Option<Vec<u8>>, Error> {
+    ) -> Result<TalosAuth, Error> {
         if client_identifier.hba_md5 != CheckResult::Allow
             && client_identifier.hba_scram != CheckResult::Allow
         {
-            return Ok(None);
+            return Ok(TalosAuth::Skipped);
         }
 
         if admin {
-            return Ok(None);
+            return Ok(TalosAuth::Skipped);
         }
 
         let username = &client_identifier.username;
         if !talos.matches_username(username) {
-            return Ok(None);
+            return Ok(TalosAuth::Skipped);
         }
 
         plain_password_challenge(write).await?;
@@ -445,7 +464,7 @@ where
             // not UTF, fallback is possible
             ValidateTalosTokenResult::NotUTF => {
                 if talos.allow_auth_fallback {
-                    return Ok(Some(password));
+                    return Ok(TalosAuth::Fallback(password));
                 }
                 error_response_terminal(
                     write,
@@ -457,7 +476,7 @@ where
             // not a token
             ValidateTalosTokenResult::NotToken(e) => {
                 if talos.allow_auth_fallback {
-                    return Ok(Some(password));
+                    return Ok(TalosAuth::Fallback(password));
                 }
                 error_response_terminal(
                     write,
@@ -482,6 +501,7 @@ where
         let resolved = resolve_talos_user(
             &client_identifier.pool_name,
             &token.client_id,
+            &token.iss_by_user,
             token.role,
             crate::pool::static_pool_exists,
         );
@@ -491,10 +511,11 @@ where
             token.role,
             &resolved,
         );
-        client_identifier.application_name = token.client_id;
+        let user_issued = !token.iss_by_user.is_empty();
+        client_identifier.application_name = if user_issued {token.iss_by_user} else {token.client_id};
         client_identifier.username = resolved.username;
         client_identifier.is_talos = true;
-        Ok(None)
+        Ok(TalosAuth::Authenticated {user_issued})
     }
 
     async fn validate_talos_token(
@@ -577,6 +598,78 @@ mod talos_tests {
     use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
 
     #[tokio::test]
+    async fn authenticated_talos_distinguishes_user_and_service_tokens() {
+        use crate::auth::talos::{load_talos_pub_key, TALOS_KEYS};
+        use jwt::{AlgorithmType, Header, PKeyWithDigest, SignWithKey, Token};
+        use openssl::{hash::MessageDigest, pkey::PKey, rsa::Rsa};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let public = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(public.path(), key.public_key_to_pem().unwrap()).unwrap();
+        let kid = public.path().file_stem().unwrap().to_str().unwrap();
+        let signer = PKeyWithDigest {
+            key,
+            digest: MessageDigest::sha256(),
+        };
+        let talos = Talos {
+            databases: vec!["billing".into()],
+            allow_auth_fallback: true,
+            ..Talos::default()
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (issuer, expected_name, expected_user_issued) in [
+            (Some("alice"), "alice", true),
+            (None, "billing-api", false),
+            (Some(""), "billing-api", false),
+        ] {
+            let mut claims = serde_json::json!({
+                "clientId": "billing-api",
+                "exp": now + 300,
+                "resource_access": {"postgres:billing": {"roles": ["analyst"]}}
+            });
+            if let Some(user) = issuer {
+                claims["issuedByUser"] = user.into();
+            }
+            let header = Header {
+                algorithm: AlgorithmType::Rs256,
+                key_id: Some(kid.into()),
+                ..Default::default()
+            };
+            let token = Token::new(header, claims).sign_with_key(&signer).unwrap();
+            let mut packet = vec![b'p'];
+            packet.extend_from_slice(&(token.as_str().len() as i32 + 5).to_be_bytes());
+            packet.extend_from_slice(token.as_str().as_bytes());
+            packet.push(0);
+
+            let mut client = ClientIdentifier::new("client-app", "talos", "billing", "localhost");
+            client.hba_scram = CheckResult::Allow;
+            let mut read = packet.as_slice();
+            let mut write = Vec::new();
+            load_talos_pub_key(public.path().to_str().unwrap().into())
+                .await
+                .unwrap();
+            let result =
+                Client::try_authenticate_talos(&mut read, &mut write, &mut client, false, &talos)
+                    .await;
+            TALOS_KEYS.write().await.remove(kid);
+
+            assert!(matches!(
+                result.unwrap(),
+                TalosAuth::Authenticated { user_issued } if user_issued == expected_user_issued
+            ));
+            assert!(client.is_talos);
+            assert_eq!(client.username, "analyst");
+            assert_eq!(client.application_name, expected_name);
+            assert!(read.is_empty());
+            assert_eq!(write, b"R\0\0\0\x08\0\0\0\x03");
+        }
+    }
+
+    #[tokio::test]
     async fn fallback_returns_the_only_password_response_without_sending_fatal() {
         for enabled in [false, true] {
             let talos = Talos {
@@ -594,7 +687,7 @@ mod talos_tests {
             assert!(read.is_empty());
             assert_eq!(&write[..9], b"R\0\0\0\x08\0\0\0\x03");
             if enabled {
-                assert_eq!(result.unwrap().unwrap(), b"secret\0");
+                assert!(matches!(result.unwrap(), TalosAuth::Fallback(password) if password == b"secret\0"));
                 assert_eq!(write.len(), 9);
             } else {
                 assert!(matches!(result, Err(Error::AuthError(_))));
@@ -642,7 +735,7 @@ mod talos_tests {
                 assert!(!client.is_talos, "{case}");
                 assert_eq!(&write[..9], b"R\0\0\0\x08\0\0\0\x03", "{case}");
                 if enabled {
-                    assert_eq!(result.unwrap().as_deref(), Some(body), "{case}");
+                    assert!(matches!(result.unwrap(), TalosAuth::Fallback(password) if password == body), "{case}");
                     assert_eq!(write.len(), 9, "{case}");
                 } else {
                     assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
@@ -718,7 +811,7 @@ mod talos_tests {
                 .await
                 .unwrap();
 
-                assert!(response.is_none());
+                assert!(matches!(response, TalosAuth::Skipped));
                 assert_eq!(read, packet);
                 assert!(write.is_empty());
                 assert!(!client.is_talos);
@@ -746,7 +839,7 @@ mod talos_tests {
         )
         .await
         .unwrap();
-        assert!(response.is_none());
+        assert!(matches!(response, TalosAuth::Skipped));
         assert!(write.is_empty());
         assert!(!client.is_talos);
     }

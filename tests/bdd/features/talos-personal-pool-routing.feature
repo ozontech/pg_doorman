@@ -194,3 +194,47 @@ Feature: Talos clientId pool routing
       """
     When we open Talos session 'c1' as client_id 'billing-api' role 'read_only' database 'example_db' signed with 'talos1'
     Then pg_doorman log contains "username=billing-api route=personal_pool"
+
+  @talos-issuer-activity
+  Scenario Outline: Application name follows the Talos client on a shared PostgreSQL backend
+    Given pg_doorman started with config:
+      """
+      [general]
+      host = "127.0.0.1"
+      port = ${DOORMAN_PORT}
+      admin_username = "admin"
+      admin_password = "admin"
+      pg_hba.content = "host all talos 127.0.0.1/32 md5"
+
+      [talos]
+      keys = ["${TALOS1_PUBKEY_PATH}"]
+      databases = ["example_db"]
+
+      [pools.example_db]
+      server_host = "127.0.0.1"
+      server_port = ${PG_PORT}
+      pool_mode = "transaction"
+      sync_server_parameters = true
+      application_name = "pool-default"
+      startup_parameters = <parameters>
+
+      [[pools.example_db.users]]
+      username = "read_only"
+      password = ""
+      pool_size = 1
+      """
+    Given the next Talos token is issued by "alice"
+    When we open Talos session 'a' as client_id 'reporting' role 'read_only' database 'example_db' signed with 'talos1'
+    Then pg_stat_activity shows application_name "<alice>" for session "a" on shared backend "reports"
+    Given the next Talos token is issued by "bob"
+    And the next Talos session supplies application_name "client-choice"
+    When we open Talos session 'b' as client_id 'reporting' role 'read_only' database 'example_db' signed with 'talos1'
+    Then pg_stat_activity shows application_name "<bob>" for session "b" on shared backend "reports"
+    And pg_stat_activity shows application_name "<alice>" for session "a" on shared backend "reports"
+    When we open Talos session 'service' as client_id 'reporting' role 'read_only' database 'example_db' signed with 'talos1'
+    Then pg_stat_activity shows application_name "<service>" for session "service" on shared backend "reports"
+
+    Examples:
+      | parameters                     | alice | bob   | service      |
+      | {}                             | alice | bob   | pool-default |
+      | { application_name = "fixed" } | fixed | fixed | fixed        |

@@ -114,13 +114,16 @@ fn is_routable_client_id(client_id: &str) -> bool {
 /// Selects a Talos pool user: `clientId`, `srv-<clientId>`, then max role.
 ///
 /// Invalid `clientId` is ignored for routing, not for authentication.
+/// User-issued tokens must skip personal and service-account
+/// pools and use the highest authorized role.
 pub fn resolve_talos_user(
     pool_name: &str,
     client_id: &str,
+    iss_by_user: &str,
     max_role: Role,
     pool_exists: impl Fn(&str, &str) -> bool,
 ) -> TalosResolution {
-    if is_routable_client_id(client_id) {
+    if iss_by_user.is_empty() && is_routable_client_id(client_id) {
         if pool_exists(pool_name, client_id) {
             return TalosResolution {
                 username: client_id.to_string(),
@@ -134,15 +137,18 @@ pub fn resolve_talos_user(
                 source: TalosUserSource::ServicePool,
             };
         }
-        let parsed_service_name = client_id.split("|").nth(1).unwrap_or(client_id);
-        let service_account = format!("srv-{parsed_service_name}");
-        if pool_exists(pool_name, &service_account) {
-            return TalosResolution {
-                username: service_account,
-                source: TalosUserSource::ServicePool,
-            };
+        // `s2i|service_name` -> srv-service_name
+        if let Some(parsed_service_name) = client_id.split('|').nth(1) {
+            let service_account = format!("srv-{parsed_service_name}");
+
+            if pool_exists(pool_name, &service_account) {
+                return TalosResolution {
+                    username: service_account,
+                    source: TalosUserSource::ServicePool,
+                };
+            }
         }
-    } else if !client_id.is_empty() {
+    } else if iss_by_user.is_empty() && !client_id.is_empty() {
         log::warn!(
             "[talos] client_id {client_id:?} contains control characters; using max-role pool"
         );
@@ -198,6 +204,8 @@ struct TalosClaims {
     default_claims: RegisteredClaims, // https://tools.ietf.org/html/rfc7519#page-9
     #[serde(rename = "clientId")]
     client_id: String,
+    #[serde(default, rename = "issuedByUser")]
+    iss_by_user: String,
     #[serde(rename = "resource_access")]
     resource_access: HashMap<String, TalosClaimsRoles>,
 }
@@ -208,6 +216,7 @@ pub struct TalosParsedToken {
     pub client_id: String,
     #[allow(dead_code)]
     pub valid_until: u64,
+    pub iss_by_user: String,
 }
 
 impl TalosClaims {
@@ -229,7 +238,7 @@ impl TalosClaims {
         // Check expiration claim
         match self.default_claims.expiration {
             Some(expiration) => {
-                if now > expiration {
+                if now >= expiration {
                     return Err(Error::JWTValidate(format!(
                         "Token has expired. Current time: {now}, expired at: {expiration}"
                     )));
@@ -336,6 +345,7 @@ fn authorize_talos_claims(
         role: max_role,
         client_id: claim.client_id,
         valid_until: claim.default_claims.expiration.unwrap(),
+        iss_by_user: claim.iss_by_user,
     })
 }
 
@@ -475,6 +485,7 @@ mod tests {
             },
             client_id: "test-client".to_string(),
             resource_access: HashMap::new(),
+            iss_by_user: String::new(),
         };
         assert!(valid_claims.validate().is_ok());
 
@@ -486,6 +497,7 @@ mod tests {
             },
             client_id: "test-client".to_string(),
             resource_access: HashMap::new(),
+            iss_by_user: String::new(),
         };
         assert!(expired_claims.validate().is_err());
 
@@ -498,6 +510,7 @@ mod tests {
             },
             client_id: "test-client".to_string(),
             resource_access: HashMap::new(),
+            iss_by_user: String::new(),
         };
         assert!(not_yet_valid_claims.validate().is_err());
 
@@ -509,6 +522,7 @@ mod tests {
             },
             client_id: "test-client".to_string(),
             resource_access: HashMap::new(),
+            iss_by_user: String::new(),
         };
         assert!(missing_expiration_claims.validate().is_err());
     }
@@ -557,6 +571,7 @@ mod tests {
             default_claims: Default::default(),
             client_id: "client-id".to_string(),
             resource_access: HashMap::new(),
+            iss_by_user: String::new(),
         };
         claims.resource_access.insert(
             "postgres.stg:database-1".to_string(),
@@ -608,6 +623,7 @@ mod tests {
             },
             client_id: "client-id".into(),
             resource_access: HashMap::new(),
+            iss_by_user: String::new(),
         };
         let token = sign_with_jwt_priv_key(expired, private_path, key_name)
             .await
@@ -629,6 +645,7 @@ mod tests {
                 ..Default::default()
             },
             client_id: "billing-api".into(),
+            iss_by_user: String::new(),
             resource_access: HashMap::from([(
                 "postgres.stg:billing".into(),
                 TalosClaimsRoles {
@@ -814,7 +831,7 @@ mod tests {
 
     #[test]
     fn resolve_personal_pool_wins() {
-        let resolved = resolve_talos_user("billing_db", "billing-api", Role::Owner, |db, user| {
+        let resolved = resolve_talos_user("billing_db", "billing-api", "", Role::Owner, |db, user| {
             db == "billing_db" && matches!(user, "billing-api" | "srv-billing-api")
         });
         assert_eq!(resolved.source, TalosUserSource::Personal);
@@ -824,7 +841,7 @@ mod tests {
     #[test]
     fn resolve_falls_through_to_service_pool() {
         let resolved =
-            resolve_talos_user("billing_db", "billing-api", Role::ReadOnly, |_, user| {
+            resolve_talos_user("billing_db", "billing-api", "", Role::ReadOnly, |_, user| {
                 user == "srv-billing-api"
             });
         assert_eq!(resolved.source, TalosUserSource::ServicePool);
@@ -834,7 +851,10 @@ mod tests {
     #[test]
     fn resolve_service_pool_from_prefixed_client_id() {
         let resolved =
-            resolve_talos_user("billing_db", "s2i|test-service", Role::Owner, |db, user| {
+            resolve_talos_user(
+                "billing_db",
+                "s2i|test-service", "",
+                Role::Owner, |db, user| {
                 db == "billing_db" && user == "srv-test-service"
             });
         assert_eq!(resolved.source, TalosUserSource::ServicePool);
@@ -846,6 +866,7 @@ mod tests {
         let resolved = resolve_talos_user(
             "billing_db",
             "s2i|test-service",
+            "",
             Role::ReadWrite,
             |db, user| {
                 db == "billing_db" && matches!(user, "srv-s2i|test-service" | "srv-test-service")
@@ -858,7 +879,7 @@ mod tests {
     #[test]
     fn resolve_falls_back_to_max_role_when_service_account_missing() {
         let resolved =
-            resolve_talos_user("billing_db", "s2i|test-service", Role::ReadWrite, |_, _| {
+            resolve_talos_user("billing_db", "s2i|test-service", "", Role::ReadWrite, |_, _| {
                 false
             });
         assert_eq!(resolved.source, TalosUserSource::MaxRole);
@@ -867,7 +888,7 @@ mod tests {
 
     #[test]
     fn resolve_falls_through_to_max_role() {
-        let resolved = resolve_talos_user("billing_db", "billing-api", Role::Owner, |_, _| false);
+        let resolved = resolve_talos_user("billing_db", "billing-api", "", Role::Owner, |_, _| false);
         assert_eq!(resolved.source, TalosUserSource::MaxRole);
         assert_eq!(resolved.username, "owner");
     }
@@ -880,7 +901,7 @@ mod tests {
             (Role::ReadOnly, "read_only"),
             (Role::Analyst, "analyst"),
         ] {
-            let resolved = resolve_talos_user("db", "billing-api", role, |_, _| false);
+            let resolved = resolve_talos_user("db", "billing-api", "", role, |_, _| false);
             assert_eq!(resolved.source, TalosUserSource::MaxRole);
             assert_eq!(resolved.username, expected);
         }
@@ -890,7 +911,7 @@ mod tests {
     fn resolve_skips_personal_when_client_id_empty() {
         use std::cell::Cell;
         let calls = Cell::new(0u32);
-        let resolved = resolve_talos_user("billing_db", "", Role::Owner, |_, _| {
+        let resolved = resolve_talos_user("billing_db", "", "", Role::Owner, |_, _| {
             calls.set(calls.get() + 1);
             true
         });
@@ -906,7 +927,7 @@ mod tests {
     fn resolve_skips_personal_when_client_id_has_null() {
         use std::cell::Cell;
         let calls = Cell::new(0u32);
-        let resolved = resolve_talos_user("billing_db", "foo\0bar", Role::Owner, |_, _| {
+        let resolved = resolve_talos_user("billing_db", "foo\0bar", "", Role::Owner, |_, _| {
             calls.set(calls.get() + 1);
             true
         });
@@ -920,8 +941,28 @@ mod tests {
 
     #[test]
     fn resolve_skips_personal_when_client_id_has_control_char() {
-        let resolved = resolve_talos_user("billing_db", "foo\u{0001}", Role::Owner, |_, _| true);
+        let resolved = resolve_talos_user("billing_db", "foo\u{0001}", "", Role::Owner, |_, _| true);
         assert_eq!(resolved.source, TalosUserSource::MaxRole);
+    }
+
+    #[test]
+    fn resolve_user_issued_token_always_uses_role() {
+        for client_id in [
+            "billing-api",
+            "s2i|billing-api",
+            "",
+            "invalid\nclient",
+        ] {
+            let resolved = resolve_talos_user(
+                "billing_db",
+                client_id,
+                "alice",
+                Role::Analyst,
+                |_, _| panic!("U2I token must skip pool lookup"),
+            );
+            assert_eq!(resolved.source, TalosUserSource::MaxRole);
+            assert_eq!(resolved.username, "analyst");
+        }
     }
 
     #[test]
