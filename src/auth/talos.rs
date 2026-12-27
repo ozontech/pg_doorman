@@ -74,6 +74,7 @@ pub struct TalosResolution {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Copy, Clone)]
 pub enum Role {
+    Analyst = 0,
     ReadOnly = 1,
     ReadWrite = 2,
     Owner = 3,
@@ -90,6 +91,7 @@ impl FromStr for Role {
             "owner" => Ok(Role::Owner),
             "read_write" => Ok(Role::ReadWrite),
             "read_only" => Ok(Role::ReadOnly),
+            "analyst" => Ok(Role::Analyst),
             _ => Err(RoleFromStr(())),
         }
     }
@@ -100,6 +102,7 @@ pub fn talos_role_to_string(r: Role) -> String {
         Role::Owner => "owner".to_string(),
         Role::ReadWrite => "read_write".to_string(),
         Role::ReadOnly => "read_only".to_string(),
+        Role::Analyst => "analyst".to_string(),
     }
 }
 
@@ -453,6 +456,7 @@ mod tests {
         assert_eq!(talos_role_to_string(Role::Owner), "owner");
         assert_eq!(talos_role_to_string(Role::ReadWrite), "read_write");
         assert_eq!(talos_role_to_string(Role::ReadOnly), "read_only");
+        assert_eq!(talos_role_to_string(Role::Analyst), "analyst");
     }
 
     #[test]
@@ -673,6 +677,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_token_accepts_analyst_as_the_only_role() {
+        let result = extract_signed_billing_token(billing_claims(&["analyst"])).await;
+        assert!(matches!(
+            result,
+            ExtractTalosTokenResult::ValidToken(TalosParsedToken {
+                role: Role::Analyst,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn analyst_has_the_lowest_priority() {
+        for (name, expected) in [
+            ("read_only", Role::ReadOnly),
+            ("read_write", Role::ReadWrite),
+            ("owner", Role::Owner),
+        ] {
+            for roles in [["analyst", name], [name, "analyst"]] {
+                let parsed =
+                    authorize_talos_claims(billing_claims(&roles), &["billing".into()]).unwrap();
+                assert_eq!(parsed.role, expected, "{roles:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn signed_token_with_future_not_before_fails_authorization() {
         let mut claims = billing_claims(&["read_only"]);
         claims.default_claims.not_before = Some(claims.default_claims.expiration.unwrap() - 1800);
@@ -847,6 +878,7 @@ mod tests {
             (Role::Owner, "owner"),
             (Role::ReadWrite, "read_write"),
             (Role::ReadOnly, "read_only"),
+            (Role::Analyst, "analyst"),
         ] {
             let resolved = resolve_talos_user("db", "billing-api", role, |_, _| false);
             assert_eq!(resolved.source, TalosUserSource::MaxRole);

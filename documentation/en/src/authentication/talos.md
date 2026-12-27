@@ -9,8 +9,8 @@ If you operate inside Ozon's Talos identity stack, this is the integration. Outs
 1. A client connects with the username set by `talos.username` (default `talos`) and a JWT as the password.
 2. PgDoorman reads the `kid` field from the JWT header and looks up the matching public key in `talos.keys`.
 3. The token is verified (RS256, `exp`, `nbf`).
-4. PgDoorman walks `resource_access` keys, splits each on `:`, and matches the part **after the colon** against `talos.databases`. So a key like `"postgres.stg:billing"` matches the `billing` database. The roles from every matching entry are collected; the highest wins (`owner` > `read_write` > `read_only`).
-5. The connection is authenticated against a pool user named after the role: `owner`, `read_write`, or `read_only`. That user **must** exist in the pool.
+4. PgDoorman walks `resource_access` keys, splits each on `:`, and matches the part **after the colon** against `talos.databases`. So a key like `"postgres.stg:billing"` matches the `billing` database. The roles from every matching entry are collected; the highest wins (`owner` > `read_write` > `read_only` > `analyst`).
+5. The connection is authenticated against a pool user named after the role: `owner`, `read_write`, `read_only` or `analyst`. That user **must** exist in the pool.
 
 The client identity (`clientId` from the token) is preserved in `application_name` and audit logs.
 
@@ -49,6 +49,10 @@ pools:
         server_username: "billing_ro"
         server_password: "md5..."
         pool_size: 60
+      - username: "analyst"
+        server_username: "billing_analyst"
+        server_password: "md5..."
+        pool_size: 10
 ```
 
 The file stem of each key (`abc123`, `def456`) is the `kid` matched against the JWT header.
@@ -91,6 +95,6 @@ See [Overview](overview.md#dispatch-order).
 ## Caveats
 
 - If you change `talos.username`, update client connections and any HBA rules that name the old user.
-- The role-to-user mapping is fixed: `owner`, `read_write`, `read_only`. Custom role names need code changes.
+- The role-to-user mapping is fixed: `owner`, `read_write`, `read_only`, `analyst`. Custom role names need code changes.
 - Multiple roles in the same `resource_access` entry collapse to the maximum. There is no "deny" semantics.
 - Public keys are loaded once at startup and reloaded on `SIGHUP`.
