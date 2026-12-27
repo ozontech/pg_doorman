@@ -260,15 +260,6 @@ where
         );
         let admin = matches!(pool_name.as_str(), "pgdoorman" | "pgbouncer");
 
-        let password_response = Self::try_authenticate_talos(
-            &mut read,
-            &mut write,
-            &mut client_identifier,
-            admin,
-            &config_arc().talos,
-        )
-        .await?;
-
         // Kick any client that's not admin while we're in admin-only mode.
         if !admin && admin_only {
             error_response_terminal(
@@ -279,6 +270,15 @@ where
             .await?;
             return Err(Error::ShuttingDown);
         }
+
+        let password_response = Self::try_authenticate_talos(
+            &mut read,
+            &mut write,
+            &mut client_identifier,
+            admin,
+            &config_arc().talos,
+        )
+        .await?;
 
         // Final HBA decision: if neither md5 nor scram is explicitly allowed or trusted,
         // the connection is not permitted by HBA. `Deny` indicates explicit `reject` rule,
@@ -483,7 +483,7 @@ where
             &client_identifier.pool_name,
             &token.client_id,
             token.role,
-            crate::pool::pool_exists,
+            crate::pool::static_pool_exists,
         );
         log_talos_routing(
             &token.client_id,
