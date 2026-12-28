@@ -1,5 +1,20 @@
 # Changelog
 
+### 3.13.0
+
+#### [Talos authentication](authentication/talos.md)
+
+- `talos.username` defaults to `talos`. Set it to `"*"` to try Talos for
+  all eligible non-admin connections. Use `hostssl` to protect plaintext
+  password responses.
+- `talos.allow_auth_fallback` (default `false`) lets PAM reuse the original
+  password without a second challenge when Talos classifies it as a non-token.
+- Talos now requires a static pool user and supports `analyst` as the
+  lowest-priority role.
+- A nonempty `issuedByUser` must match the login name exactly. PgDoorman
+  skips personal and service pools, routes by highest role, and sets
+  `application_name` to the issuer.
+
 ### 3.12.0
 
 #### Large batches no longer stall, and the backend send timeout counts idle time only
