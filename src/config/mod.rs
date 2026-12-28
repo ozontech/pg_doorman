@@ -250,10 +250,7 @@ impl Default for Config {
             general: General::default(),
             web: Web::empty(),
             pools: HashMap::default(),
-            talos: Talos {
-                keys: vec![],
-                databases: vec![],
-            },
+            talos: Talos::default(),
             include: Include { files: Vec::new() },
         }
     }

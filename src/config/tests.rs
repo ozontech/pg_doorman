@@ -1665,20 +1665,45 @@ fn tcp_transport(ip: &str) -> ClientTransport {
     ClientTransport::Tcp { peer, ssl: false }
 }
 
+fn assert_hba_decisions(general: &General, expected: CheckResult) {
+    for transport in [
+        tcp_transport("10.0.0.5"),
+        tcp_transport("2001:db8::1"),
+        ClientTransport::Unix,
+    ] {
+        for method in ["md5", "scram-sha-256"] {
+            assert_eq!(
+                check_hba_with_general(general, &transport, method, "alice", "app"),
+                expected,
+                "{transport:?}, {method}"
+            );
+        }
+    }
+}
+
 #[test]
-fn check_hba_legacy_empty_allows_unix() {
-    // Legacy branch, nothing configured: any transport is allowed. Kept as a
-    // baseline so the next two tests document what changes once Unix
-    // enters the picture.
-    let general = General::default();
-    assert_eq!(
-        check_hba_with_general(&general, &ClientTransport::Unix, "md5", "alice", "app"),
-        CheckResult::Allow
-    );
-    assert_eq!(
-        check_hba_with_general(&general, &tcp_transport("10.0.0.5"), "md5", "alice", "app"),
-        CheckResult::Allow
-    );
+fn default_hba_allows_md5_and_scram() {
+    assert_hba_decisions(&General::default(), CheckResult::Allow);
+    for settings in ["", "hba = []"] {
+        let general: General = toml::from_str(&format!(
+            "admin_username = 'admin'\nadmin_password = 'test'\n{settings}"
+        ))
+        .unwrap();
+        assert_hba_decisions(&general, CheckResult::Allow);
+    }
+}
+
+#[test]
+fn explicitly_empty_pg_hba_matches_nothing() {
+    let general: General = toml::from_str(
+        r#"
+        admin_username = "admin"
+        admin_password = "test"
+        pg_hba = ""
+        "#,
+    )
+    .unwrap();
+    assert_hba_decisions(&general, CheckResult::NotMatched);
 }
 
 #[test]

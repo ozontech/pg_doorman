@@ -1,5 +1,8 @@
 //! Mock implementations for authentication testing.
 
+use crate::errors::Error;
+use crate::pool::{ConnectionPool, PoolIdentifier};
+use std::cell::RefCell;
 use std::io::{Error as IoError, ErrorKind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -107,4 +110,50 @@ where
         Poll::Ready(val) => val,
         Poll::Pending => panic!("Future is still pending"),
     }
+}
+
+// Only the scoped fallback test substitutes the pool and PAM service.
+// Concurrent tests keep using the normal implementations.
+tokio::task_local! {
+    pub(crate) static PAM_STUB: PamStub;
+}
+
+pub(crate) struct PamStub {
+    pub pool: ConnectionPool,
+    pub dynamic: bool,
+    pub available: bool,
+    pub calls: RefCell<Vec<(String, String, String)>>,
+}
+
+pub(super) fn get_pool(db: &str, user: &str) -> Option<ConnectionPool> {
+    PAM_STUB
+        .try_with(|stub| {
+            let settings = &stub.pool.settings;
+            (settings.db == db && settings.user.username == user).then(|| stub.pool.clone())
+        })
+        .unwrap_or_else(|_| crate::pool::get_pool(db, user))
+}
+
+pub(super) fn is_dynamic_pool(id: &PoolIdentifier) -> bool {
+    PAM_STUB
+        .try_with(|stub| {
+            let settings = &stub.pool.settings;
+            stub.dynamic && settings.db == id.db && settings.user.username == id.user
+        })
+        .unwrap_or_else(|_| crate::pool::is_dynamic_pool(id))
+}
+
+pub(super) fn pam_auth(service: &str, username: &str, password: &str) -> Result<(), Error> {
+    PAM_STUB
+        .try_with(|stub| {
+            stub.calls
+                .borrow_mut()
+                .push((service.into(), username.into(), password.into()));
+            if stub.available {
+                Ok(())
+            } else {
+                Err(Error::AuthError("PAM unavailable".into()))
+            }
+        })
+        .unwrap_or_else(|_| crate::auth::pam::pam_auth(service, username, password))
 }

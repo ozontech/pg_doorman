@@ -1231,6 +1231,15 @@ pub fn pool_exists(db: &str, user: &str) -> bool {
     (*(*POOLS.load())).contains_key(&PoolIdentifier::new(db, user))
 }
 
+/// Returns true if the static pool identified by `(db, user)` is registered.
+///
+/// Use this for routing checks that only need presence, not the pool clone.
+pub fn static_pool_exists(db: &str, user: &str) -> bool {
+    let id = PoolIdentifier::new(db, user);
+
+    POOLS.load().contains_key(&id) && !is_dynamic_pool(&id)
+}
+
 /// Get pool-level configuration by database name.
 /// Returns the Pool config if the database exists in configuration.
 /// Used by auth_query to find auth_query config when user is not in static config.
