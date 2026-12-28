@@ -274,6 +274,7 @@ fn get_key_from_token(header: &Header) -> Result<&str, Error> {
 }
 
 pub async fn extract_talos_token(
+    username: &str,
     access_token: &str,
     databases: &[String],
 ) -> ExtractTalosTokenResult {
@@ -319,7 +320,7 @@ pub async fn extract_talos_token(
 
     // authorize
     let (_, claim) = token.into();
-    match authorize_talos_claims(claim, databases) {
+    match authorize_talos_claims(claim, username, databases) {
         Ok(parsed) => ExtractTalosTokenResult::ValidToken(parsed),
         Err(err) => ExtractTalosTokenResult::AuthorizeFail(err),
     }
@@ -327,9 +328,18 @@ pub async fn extract_talos_token(
 
 fn authorize_talos_claims(
     claim: TalosClaims,
+    username: &str,
     databases: &[String],
 ) -> Result<TalosParsedToken, Error> {
     claim.validate()?;
+
+    // user-issued token must match the supplied username from protocol
+    if !claim.iss_by_user.is_empty() && username != claim.iss_by_user {
+        return Err(Error::AuthError(
+            format!("Username {username:?} does not match issuedByUser {:?} from Token",
+            claim.iss_by_user)
+        ))
+    }
 
     let mut string_roles = vec![];
     for (k, v) in claim.resource_access {
@@ -526,7 +536,7 @@ mod tests {
         let token = key.sign(claims, key.kid());
         key.load().await;
         let databases = vec!["database".to_string(), "database-1".to_string()];
-        let result = extract_talos_token(&token, &databases).await;
+        let result = extract_talos_token("talos", &token, &databases).await;
         let ExtractTalosTokenResult::ValidToken(parsed) = result else {
             panic!("Expected a valid token, got {result:?}");
         };
@@ -534,14 +544,14 @@ mod tests {
         assert_eq!(parsed.client_id, "client-id");
         assert_eq!(parsed.valid_until, now + 3600);
 
-        let unauthorized = extract_talos_token(&token, &vec!["other".into()]).await;
+        let unauthorized = extract_talos_token("talos", &token, &["other".into()]).await;
         assert!(matches!(
             unauthorized,
             ExtractTalosTokenResult::AuthorizeFail(Error::AuthError(_))
         ));
 
         let (unsigned, _) = token.rsplit_once('.').unwrap();
-        let rejected = extract_talos_token(&format!("{unsigned}.AAAA"), &databases).await;
+        let rejected = extract_talos_token("talos", &format!("{unsigned}.AAAA"), &databases).await;
         assert!(matches!(
             rejected,
             ExtractTalosTokenResult::VerifyFail(Error::JWTValidate(_))
@@ -557,7 +567,7 @@ mod tests {
             iss_by_user: String::new(),
         };
         let token = key.sign(expired, key.kid());
-        let result = extract_talos_token(&token, &databases).await;
+        let result = extract_talos_token("talos", &token, &databases).await;
         key.unload().await;
         assert!(matches!(
             result,
@@ -567,19 +577,69 @@ mod tests {
 
     async fn extract_signed_billing_token(claims: Value) -> ExtractTalosTokenResult {
         let key = TestKey::generate();
-        extract_with_keys(claims, &key, &key).await
+        extract_with_keys("talos", claims, &key, &key).await
     }
 
     async fn extract_with_keys(
+        username: &str,
         claims: Value,
         signer: &TestKey,
         trusted: &TestKey,
     ) -> ExtractTalosTokenResult {
         let token = signer.sign(claims, trusted.kid());
         trusted.load().await;
-        let result = extract_talos_token(&token, &["billing".into()]).await;
+        let result = extract_talos_token(username, &token, &["billing".into()]).await;
         trusted.unload().await;
         result
+    }
+
+    #[tokio::test]
+    async fn signed_user_token_requires_exact_issuer_username_match() {
+        let key = TestKey::generate();
+        for (username, issuer, allowed) in [
+            ("alice", "alice", true),
+            ("Иван", "Иван", true),
+            ("alice", "bob", false),
+            ("alice", "Alice", false),
+            ("alice", "alice ", false),
+            ("talos", "alice", false),
+        ] {
+            let mut claims = billing_claims(&["read_only"]);
+            claims["issuedByUser"] = json!(issuer);
+            let result = extract_with_keys(username, claims, &key, &key).await;
+            let case = format!("username={username:?}, issuer={issuer:?}");
+            if allowed {
+                let ExtractTalosTokenResult::ValidToken(token) = result else {
+                    panic!("{case}: expected a valid token, got {result:?}");
+                };
+                assert_eq!(token.iss_by_user, issuer, "{case}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        ExtractTalosTokenResult::AuthorizeFail(Error::AuthError(_))
+                    ),
+                    "{case}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn service_token_does_not_require_username_to_match_client_id() {
+        let key = TestKey::generate();
+        for issuer in [None, Some("")] {
+            let mut claims = billing_claims(&["read_only"]);
+            if let Some(value) = issuer {
+                claims["issuedByUser"] = json!(value);
+            }
+            let result = extract_with_keys("alice", claims, &key, &key).await;
+            let ExtractTalosTokenResult::ValidToken(token) = result else {
+                panic!("issuer={issuer:?}: expected a service token, got {result:?}");
+            };
+            assert!(token.iss_by_user.is_empty());
+            assert_eq!(token.client_id, "billing-api");
+        }
     }
 
     #[tokio::test]
@@ -615,7 +675,7 @@ mod tests {
         ] {
             for roles in [["analyst", name], [name, "analyst"]] {
                 let claims = serde_json::from_value(billing_claims(&roles)).unwrap();
-                let parsed = authorize_talos_claims(claims, &["billing".into()]).unwrap();
+                let parsed = authorize_talos_claims(claims, "talos", &["billing".into()]).unwrap();
                 assert_eq!(parsed.role, expected, "{roles:?}");
             }
         }
@@ -659,7 +719,8 @@ mod tests {
         let private = TestKey::generate();
         let public = TestKey::generate();
         // The kid selects a loaded key, but the signer belongs to another pair.
-        let result = extract_with_keys(billing_claims(&["read_only"]), &private, &public).await;
+        let result =
+            extract_with_keys("talos", billing_claims(&["read_only"]), &private, &public).await;
         assert!(matches!(
             result,
             ExtractTalosTokenResult::VerifyFail(Error::JWTValidate(_))
@@ -688,7 +749,7 @@ mod tests {
     #[tokio::test]
     async fn test_extract_talos_token_not_token() {
         assert!(matches!(
-            extract_talos_token("invalid_token", &[]).await,
+            extract_talos_token("talos", "invalid_token", &[]).await,
             ExtractTalosTokenResult::NotToken(Error::JWTValidate(_))
         ));
     }
@@ -707,7 +768,7 @@ mod tests {
             let token = format!("{header}.{payload}.AAAA");
 
             assert!(matches!(
-                extract_talos_token(&token, &[]).await,
+                extract_talos_token("talos", &token, &[]).await,
                 ExtractTalosTokenResult::NoKid(Error::JWTValidate(_))
             ));
         }
@@ -724,7 +785,7 @@ mod tests {
         let token = format!("{header}.{payload}.AAAA");
 
         assert!(matches!(
-            extract_talos_token(&token, &[]).await,
+            extract_talos_token("talos", &token, &[]).await,
             ExtractTalosTokenResult::NoSuchKey(Error::JWTPubKey(_))
         ));
     }

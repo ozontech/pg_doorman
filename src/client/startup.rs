@@ -452,7 +452,7 @@ where
 
         plain_password_challenge(write).await?;
         let password = read_password(read).await?;
-        let token = match Self::validate_talos_token(&password, talos).await {
+        let token = match Self::validate_talos_token(username, &password, talos).await {
             ValidateTalosTokenResult::Malformed => {
                 error_response_terminal(
                     write,
@@ -518,6 +518,7 @@ where
     }
 
     async fn validate_talos_token(
+        username: &str,
         talos_token_response: &[u8],
         talos: &Talos,
     ) -> ValidateTalosTokenResult {
@@ -534,7 +535,7 @@ where
             return ValidateTalosTokenResult::NotUTF;
         };
 
-        match extract_talos_token(talos_token, &talos.databases).await {
+        match extract_talos_token(username,talos_token, &talos.databases).await {
             // valid token
             ValidToken(token) => ValidateTalosTokenResult::Valid(token),
             // not a token
@@ -615,6 +616,7 @@ mod talos_tests {
     }
 
     async fn authenticate_signed_token(
+        username: &str,
         claims: Value,
         signing_key: &TestKey,
         trusted_key: &TestKey,
@@ -624,11 +626,12 @@ mod talos_tests {
         token.push(0);
         let packet = password_packet(&token);
         let talos = Talos {
+            username: "*".into(),
             databases: vec!["billing".into()],
             allow_auth_fallback,
             ..Talos::default()
         };
-        let mut client = ClientIdentifier::new("client-app", "talos", "billing", "localhost");
+        let mut client = ClientIdentifier::new("client-app", username, "billing", "localhost");
         client.hba_scram = CheckResult::Allow;
         let mut read = packet.as_slice();
         let mut write = Vec::new();
@@ -656,7 +659,9 @@ mod talos_tests {
             if let Some(user) = issuer {
                 claims["issuedByUser"] = user.into();
             }
-            let (result, client, write) = authenticate_signed_token(claims, &key, &key, true).await;
+            let username = issuer.filter(|name| !name.is_empty()).unwrap_or("talos");
+            let (result, client, write) =
+                authenticate_signed_token(username, claims, &key, &key, true).await;
             assert!(matches!(
                 result.unwrap(),
                 TalosAuth::Authenticated { user_issued } if user_issued == expected_user_issued
@@ -665,6 +670,21 @@ mod talos_tests {
             assert_eq!(client.username, "analyst");
             assert_eq!(client.application_name, expected_name);
             assert_eq!(write, PASSWORD_CHALLENGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn issuer_username_mismatch_never_triggers_pam_fallback() {
+        let key = TestKey::generate();
+        for enabled in [false, true] {
+            let case = format!("issuer mismatch, fallback={enabled}");
+            let mut claims = billing_claims(&["analyst"]);
+            claims["issuedByUser"] = json!("bob");
+            let (result, client, write) =
+                authenticate_signed_token("alice", claims, &key, &key, enabled).await;
+            assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
+            assert_client_unchanged(&client, "alice", "client-app", &case);
+            assert_fatal_response(&write, "28000", &case);
         }
     }
 
@@ -678,7 +698,7 @@ mod talos_tests {
                 let mut claims = billing_claims(&["analyst"]);
                 claims["issuedByUser"] = issuer.clone();
                 let (result, client, write) =
-                    authenticate_signed_token(claims, &key, &key, enabled).await;
+                    authenticate_signed_token("talos", claims, &key, &key, enabled).await;
                 assert_client_unchanged(&client, "talos", "client-app", &case);
                 if enabled {
                     assert!(matches!(result, Ok(TalosAuth::Fallback(_))), "{case}");
@@ -724,7 +744,7 @@ mod talos_tests {
             ("NUL-only issuer", nul_only, &key),
         ] {
             let (result, client, write) =
-                authenticate_signed_token(claims, signer, &key, true).await;
+                authenticate_signed_token("talos", claims, signer, &key, true).await;
             assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
             assert_client_unchanged(&client, "talos", "client-app", case);
             assert_fatal_response(&write, "28000", case);
@@ -820,7 +840,8 @@ mod talos_tests {
         let no_kid = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
         let missing_key_id = format!("{no_kid}.{claims}.AAAA\0");
         assert!(matches!(
-            Client::<&[u8], Vec<u8>>::validate_talos_token(unknown_key.as_bytes(), &talos).await,
+            Client::<&[u8], Vec<u8>>::validate_talos_token("alice", unknown_key.as_bytes(), &talos)
+                .await,
             ValidateTalosTokenResult::Invalid(Error::JWTPubKey(_))
         ));
 

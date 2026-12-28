@@ -8,7 +8,7 @@ If you operate inside Ozon's Talos identity stack, this is the integration. Outs
 
 1. A client connects with the username set by `talos.username` (default `talos`) and a JWT as the password.
 2. PgDoorman reads the `kid` field from the JWT header and looks up the matching public key in `talos.keys`.
-3. The token is verified (RS256, `exp`, `nbf`).
+3. The token is verified (RS256, `exp`, `nbf`). If the token contains a nonempty `issuedByUser` claim, its value must exactly match the username supplied by the client, including case.
 4. PgDoorman walks `resource_access` keys, splits each on `:`, and matches the part **after the colon** against `talos.databases`. So a key like `"postgres.stg:billing"` matches the `billing` database. The roles from every matching entry are collected; the highest wins (`owner` > `read_write` > `read_only` > `analyst`).
 5. The connection is authenticated against a pool user named after the role: `owner`, `read_write`, `read_only` or `analyst`. That user **must** exist in the pool.
 
