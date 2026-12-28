@@ -1,9 +1,8 @@
 use crate::errors::Error;
-use jwt::{Header, PKeyWithDigest, RegisteredClaims, SignWithKey, Token, VerifyWithKey};
+use jwt::{Header, PKeyWithDigest, RegisteredClaims, Token, VerifyWithKey};
 use once_cell::sync::Lazy;
 use openssl::hash::MessageDigest;
 use openssl::pkey::{PKey, Public};
-use openssl::rsa::Rsa;
 use serde_derive::{Deserialize, Serialize};
 use std::cmp::PartialEq;
 use std::collections::HashMap;
@@ -357,64 +356,15 @@ fn authorize_talos_claims(
     })
 }
 
-#[allow(dead_code)]
-async fn sign_with_jwt_priv_key(
-    claims: TalosClaims,
-    key_filename: String,
-    key_id: String,
-) -> Result<String, Error> {
-    let priv_key_data =
-        fs::read_to_string(&key_filename).map_err(|err| Error::JWTPrivKey(err.to_string()))?;
-
-    let priv_key_rsa = Rsa::private_key_from_pem(priv_key_data.as_bytes())
-        .map_err(|err| Error::JWTPrivKey(err.to_string()))?;
-
-    let priv_key =
-        PKey::from_rsa(priv_key_rsa).map_err(|err| Error::JWTPrivKey(err.to_string()))?;
-
-    let rs256_priv_key = PKeyWithDigest {
-        digest: MessageDigest::sha256(),
-        key: priv_key,
-    };
-
-    let header = Header {
-        algorithm: jwt::AlgorithmType::Rs256,
-        key_id: Some(key_id),
-        ..Default::default()
-    };
-    Token::new(header, claims)
-        .sign_with_key(&rs256_priv_key)
-        .map(|token| token.as_str().to_owned())
-        .map_err(|err| Error::JWTPrivKey(err.to_string()))
-}
+#[cfg(test)]
+pub(crate) mod test_utils;
 
 #[cfg(test)]
 mod tests {
+    use super::test_utils::{billing_claims, TestKey};
     use super::*;
-    use std::io::Write;
-    use tempfile::NamedTempFile;
-    use jwt::{Header, RegisteredClaims};
     use base64::prelude::*;
-
-    // Helper function to generate temporary RSA key pair
-    fn generate_temp_rsa_keys() -> (NamedTempFile, NamedTempFile) {
-        // Generate RSA key pair
-        let rsa = Rsa::generate(2048).unwrap();
-
-        // Create private key PEM
-        let private_pem = rsa.private_key_to_pem().unwrap();
-        let mut private_file = NamedTempFile::new().unwrap();
-        private_file.write_all(&private_pem).unwrap();
-        private_file.flush().unwrap();
-
-        // Create public key PEM
-        let public_pem = rsa.public_key_to_pem().unwrap();
-        let mut public_file = NamedTempFile::new().unwrap();
-        public_file.write_all(&public_pem).unwrap();
-        public_file.flush().unwrap();
-
-        (private_file, public_file)
-    }
+    use serde_json::{json, Value};
 
     #[test]
     fn test_key() {
@@ -537,25 +487,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_talos_pub_key() {
-        let (_private_file, public_file) = generate_temp_rsa_keys();
-        let public_path = public_file.path().to_str().unwrap().to_string();
-        let key_name = public_file
-            .path()
-            .file_stem()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-
-        // Test loading a valid public key
-        let result = load_talos_pub_key(public_path.clone()).await;
-        assert!(result.is_ok());
-
-        // Verify the key was loaded correctly
-        {
-            let guard_read = TALOS_KEYS.read().await;
-            assert!(guard_read.contains_key(&key_name));
-        }
+        let key = TestKey::generate();
+        key.load().await;
+        assert!(TALOS_KEYS.read().await.contains_key(key.kid()));
+        key.unload().await;
 
         // Test loading a non-existent file
         let result = load_talos_pub_key("./non_existent_file.pem".to_string()).await;
@@ -564,17 +499,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_and_validate() {
-        let (private_file, public_file) = generate_temp_rsa_keys();
-        let private_path = private_file.path().to_str().unwrap().to_string();
-        let public_path = public_file.path().to_str().unwrap().to_string();
-        let key_name = public_file
-            .path()
-            .file_stem()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-
+        let key = TestKey::generate();
         let mut claims = TalosClaims {
             default_claims: Default::default(),
             client_id: "client-id".to_string(),
@@ -598,10 +523,8 @@ mod tests {
             .unwrap()
             .as_secs();
         claims.default_claims.expiration = Some(now + 3600);
-        let token = sign_with_jwt_priv_key(claims, private_path.clone(), key_name.clone())
-            .await
-            .unwrap();
-        load_talos_pub_key(public_path).await.unwrap();
+        let token = key.sign(claims, key.kid());
+        key.load().await;
         let databases = vec!["database".to_string(), "database-1".to_string()];
         let result = extract_talos_token(&token, &databases).await;
         let ExtractTalosTokenResult::ValidToken(parsed) = result else {
@@ -633,59 +556,29 @@ mod tests {
             resource_access: HashMap::new(),
             iss_by_user: String::new(),
         };
-        let token = sign_with_jwt_priv_key(expired, private_path, key_name)
-            .await
-            .unwrap();
+        let token = key.sign(expired, key.kid());
+        let result = extract_talos_token(&token, &databases).await;
+        key.unload().await;
         assert!(matches!(
-            extract_talos_token(&token, &databases).await,
+            result,
             ExtractTalosTokenResult::AuthorizeFail(Error::JWTValidate(_))
         ));
     }
 
-    fn billing_claims(roles: &[&str]) -> TalosClaims {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        TalosClaims {
-            default_claims: RegisteredClaims {
-                expiration: Some(now + 3600),
-                ..Default::default()
-            },
-            client_id: "billing-api".into(),
-            iss_by_user: String::new(),
-            resource_access: HashMap::from([(
-                "postgres.stg:billing".into(),
-                TalosClaimsRoles {
-                    roles: roles.iter().map(|role| role.to_string()).collect(),
-                },
-            )]),
-        }
-    }
-
-    async fn extract_signed_billing_token(claims: TalosClaims) -> ExtractTalosTokenResult {
-        let (private, public) = generate_temp_rsa_keys();
-        extract_with_keys(claims, &private, &public).await
+    async fn extract_signed_billing_token(claims: Value) -> ExtractTalosTokenResult {
+        let key = TestKey::generate();
+        extract_with_keys(claims, &key, &key).await
     }
 
     async fn extract_with_keys(
-        claims: TalosClaims,
-        private: &NamedTempFile,
-        public: &NamedTempFile,
+        claims: Value,
+        signer: &TestKey,
+        trusted: &TestKey,
     ) -> ExtractTalosTokenResult {
-        let key_id = public.path().file_stem().unwrap().to_str().unwrap();
-        let token = sign_with_jwt_priv_key(
-            claims,
-            private.path().to_str().unwrap().into(),
-            key_id.into(),
-        )
-        .await
-        .unwrap();
-        load_talos_pub_key(public.path().to_str().unwrap().into())
-            .await
-            .unwrap();
+        let token = signer.sign(claims, trusted.kid());
+        trusted.load().await;
         let result = extract_talos_token(&token, &["billing".into()]).await;
-        TALOS_KEYS.write().await.remove(key_id);
+        trusted.unload().await;
         result
     }
 
@@ -721,8 +614,8 @@ mod tests {
             ("owner", Role::Owner),
         ] {
             for roles in [["analyst", name], [name, "analyst"]] {
-                let parsed =
-                    authorize_talos_claims(billing_claims(&roles), &["billing".into()]).unwrap();
+                let claims = serde_json::from_value(billing_claims(&roles)).unwrap();
+                let parsed = authorize_talos_claims(claims, &["billing".into()]).unwrap();
                 assert_eq!(parsed.role, expected, "{roles:?}");
             }
         }
@@ -731,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn signed_token_with_future_not_before_fails_authorization() {
         let mut claims = billing_claims(&["read_only"]);
-        claims.default_claims.not_before = Some(claims.default_claims.expiration.unwrap() - 1800);
+        claims["nbf"] = json!(claims["exp"].as_u64().unwrap() - 1800);
         let result = extract_signed_billing_token(claims).await;
         assert!(matches!(
             result,
@@ -742,7 +635,7 @@ mod tests {
     #[tokio::test]
     async fn signed_token_without_expiration_fails_authorization() {
         let mut claims = billing_claims(&["read_only"]);
-        claims.default_claims.expiration = None;
+        claims.as_object_mut().unwrap().remove("exp");
         let result = extract_signed_billing_token(claims).await;
         assert!(matches!(
             result,
@@ -753,7 +646,7 @@ mod tests {
     #[tokio::test]
     async fn signed_token_with_null_in_issued_by_user_fails_authorization() {
         let mut claims = billing_claims(&["read_only"]);
-        claims.iss_by_user = "alice\0bob".into();
+        claims["issuedByUser"] = json!("alice\0bob");
         let result = extract_signed_billing_token(claims).await;
         assert!(matches!(
             result,
@@ -763,8 +656,8 @@ mod tests {
 
     #[tokio::test]
     async fn token_signed_by_a_different_key_fails_verification() {
-        let (private, _) = generate_temp_rsa_keys();
-        let (_, public) = generate_temp_rsa_keys();
+        let private = TestKey::generate();
+        let public = TestKey::generate();
         // The kid selects a loaded key, but the signer belongs to another pair.
         let result = extract_with_keys(billing_claims(&["read_only"]), &private, &public).await;
         assert!(matches!(
