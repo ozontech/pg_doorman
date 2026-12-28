@@ -204,9 +204,10 @@ Feature: Talos clientId pool routing
       port = ${DOORMAN_PORT}
       admin_username = "admin"
       admin_password = "admin"
-      pg_hba.content = "host all talos 127.0.0.1/32 md5"
+      pg_hba.content = "host example_db all 127.0.0.1/32 md5"
 
       [talos]
+      username = "*"
       keys = ["${TALOS1_PUBKEY_PATH}"]
       databases = ["example_db"]
 

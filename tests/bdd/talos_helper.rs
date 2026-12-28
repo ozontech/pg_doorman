@@ -55,7 +55,7 @@ async fn talos_application_name(world: &mut DoormanWorld, name: String) {
         .insert("TALOS_NEXT_APPLICATION_NAME".into(), name);
 }
 
-/// Opens a `user=talos` session with a freshly signed JWT.
+/// Log in as the token issuer, or as `talos` for service tokens.
 /// Any auth error fails the step.
 #[when(
     regex = r#"^we open Talos session '([^']+)' as client_id '([^']+)' role '([^']+)' database '([^']+)' signed with '([^']+)'$"#
@@ -81,6 +81,7 @@ pub async fn open_talos_session(
         .clone();
 
     let issuer = world.vars.remove("TALOS_NEXT_ISSUER");
+    let username = issuer.as_deref().filter(|s| !s.is_empty()).unwrap_or("talos");
     let token = build_talos_jwt(
         &client_id,
         &role,
@@ -98,10 +99,10 @@ pub async fn open_talos_session(
         .expect("failed to connect to pg_doorman");
     let app_name = world.vars.remove("TALOS_NEXT_APPLICATION_NAME");
     let extra = app_name.as_deref().map(|name| ("application_name", name));
-    conn.send_startup_with_params("talos", &database, extra.as_slice())
+    conn.send_startup_with_params(username, &database, extra.as_slice())
         .await
         .expect("failed to send startup");
-    conn.authenticate("talos", &token)
+    conn.authenticate(username, &token)
         .await
         .expect("Talos authentication failed");
 
