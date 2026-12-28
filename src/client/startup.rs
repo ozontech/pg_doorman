@@ -601,6 +601,19 @@ mod talos_tests {
     };
     use serde_json::{json, Value};
 
+    #[track_caller]
+    fn assert_client_unchanged(
+        client: &ClientIdentifier,
+        username: &str,
+        application_name: &str,
+        case: &str,
+    ) {
+        assert!(!client.is_talos, "{case}");
+        assert_eq!(client.username, username, "{case}");
+        assert_eq!(client.application_name, application_name, "{case}");
+        assert_eq!(client.pool_name, "billing", "{case}");
+    }
+
     async fn authenticate_signed_token(
         claims: Value,
         signing_key: &TestKey,
@@ -681,10 +694,7 @@ mod talos_tests {
         ] {
             let (result, client, write) = authenticate_signed_token(claims, signer, &key).await;
             assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
-            assert!(!client.is_talos, "{case}");
-            assert_eq!(client.username, "talos", "{case}");
-            assert_eq!(client.application_name, "client-app", "{case}");
-
+            assert_client_unchanged(&client, "talos", "client-app", case);
             assert_fatal_response(&write, "28000", case);
         }
     }
@@ -715,9 +725,7 @@ mod talos_tests {
                 assert!(matches!(result, Err(Error::AuthError(_))));
                 assert_fatal_response(&write, "28P01", "fallback disabled");
             }
-            assert!(!client.is_talos);
-            assert_eq!(client.username, "alice");
-            assert_eq!(client.application_name, "app");
+            assert_client_unchanged(&client, "alice", "app", "plain password");
         }
     }
 
@@ -752,7 +760,7 @@ mod talos_tests {
                 )
                 .await;
                 assert!(read.is_empty(), "{case}");
-                assert!(!client.is_talos, "{case}");
+                assert_client_unchanged(&client, "alice", "app", case);
                 if enabled {
                     assert!(
                         matches!(result.unwrap(), TalosAuth::Fallback(password) if password == body),
@@ -801,8 +809,9 @@ mod talos_tests {
                 Client::try_authenticate_talos(&mut read, &mut write, &mut client, false, &talos)
                     .await;
             assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
+            assert!(read.is_empty(), "{case}");
+            assert_client_unchanged(&client, "alice", "app", case);
             assert_fatal_response(&write, sqlstate, case);
-            assert!(!client.is_talos);
         }
     }
 
