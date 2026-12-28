@@ -160,19 +160,20 @@ pub fn resolve_talos_user(
 }
 
 /// Logs the Talos routing choice without token material.
-pub fn log_talos_routing(client_id: &str, pool_name: &str, role: Role, resolved: &TalosResolution) {
+pub fn log_talos_routing(client_id: &str, pool_name: &str, iss_by_user: &str, role: Role, resolved: &TalosResolution) {
     let route = match resolved.source {
         TalosUserSource::Personal => "personal_pool",
         TalosUserSource::ServicePool => "service_pool",
         TalosUserSource::MaxRole => "max_role",
     };
     log::info!(
-        "[talos] auth: client_id={} pool={} role={} username={} route={}",
+        "[talos] auth: client_id={} pool={} role={} username={} route={} issued_by={:?}",
         client_id,
         pool_name,
         talos_role_to_string(role),
         resolved.username,
         route,
+        if iss_by_user.is_empty() {"none"} else {iss_by_user}
     );
 }
 
@@ -249,6 +250,13 @@ impl TalosClaims {
                     "Token missing required expiration claim".into(),
                 ));
             }
+        }
+
+        // sanity
+        if self.iss_by_user.contains('\0') {
+            return Err(Error::JWTValidate(
+                "Token `issuedByUser` claim contains a null character".into(),
+            ));
         }
 
         Ok(())
@@ -743,6 +751,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_token_with_null_in_issued_by_user_fails_authorization() {
+        let mut claims = billing_claims(&["read_only"]);
+        claims.iss_by_user = "alice\0bob".into();
+        let result = extract_signed_billing_token(claims).await;
+        assert!(matches!(
+            result,
+            ExtractTalosTokenResult::AuthorizeFail(Error::JWTValidate(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn token_signed_by_a_different_key_fails_verification() {
         let (private, _) = generate_temp_rsa_keys();
         let (_, public) = generate_temp_rsa_keys();
@@ -976,7 +995,7 @@ mod tests {
                 username: "user".to_string(),
                 source,
             };
-            log_talos_routing("client", "db", Role::Owner, &resolved);
+            log_talos_routing("client", "db", "", Role::Owner, &resolved);
         }
     }
 }

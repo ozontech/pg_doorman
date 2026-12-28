@@ -461,11 +461,8 @@ where
                 return Err(Error::AuthError(
                     format!("Failed to convert Talos token to string for user: {username}. Token must be null-terminated.")));
             }
-            // not UTF, fallback is possible
+            // not UTF, fallback to PAM is impossible
             ValidateTalosTokenResult::NotUTF => {
-                if talos.allow_auth_fallback {
-                    return Ok(TalosAuth::Fallback(password));
-                }
                 error_response_terminal(
                     write,
                     "Invalid Talos token format. Token must be valid UTF-8 text.",
@@ -476,6 +473,7 @@ where
             // not a token
             ValidateTalosTokenResult::NotToken(e) => {
                 if talos.allow_auth_fallback {
+                    log::debug!("[talos] user {username} password response cannot be recognized as Talos token, trying fallback");
                     return Ok(TalosAuth::Fallback(password));
                 }
                 error_response_terminal(
@@ -508,6 +506,7 @@ where
         log_talos_routing(
             &token.client_id,
             &client_identifier.pool_name,
+            &token.iss_by_user,
             token.role,
             &resolved,
         );
@@ -768,6 +767,7 @@ mod talos_tests {
             ("missing NUL", b"secret"),
             ("embedded NUL", b"secret\0extra\0"),
             ("empty password", b"\0"),
+            ("invalid UTF-8", b"secret\xff\0"),
         ] {
             let mut client = ClientIdentifier::new("app", "alice", "billing", "localhost");
             client.hba_scram = CheckResult::Allow;
