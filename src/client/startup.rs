@@ -618,13 +618,14 @@ mod talos_tests {
         claims: Value,
         signing_key: &TestKey,
         trusted_key: &TestKey,
+        allow_auth_fallback: bool,
     ) -> (Result<TalosAuth, Error>, ClientIdentifier, Vec<u8>) {
         let mut token = signing_key.sign(claims, trusted_key.kid()).into_bytes();
         token.push(0);
         let packet = password_packet(&token);
         let talos = Talos {
             databases: vec!["billing".into()],
-            allow_auth_fallback: true,
+            allow_auth_fallback,
             ..Talos::default()
         };
         let mut client = ClientIdentifier::new("client-app", "talos", "billing", "localhost");
@@ -644,6 +645,10 @@ mod talos_tests {
         let key = TestKey::generate();
         for (issuer, expected_name, expected_user_issued) in [
             (Some("alice"), "alice", true),
+            (Some("Иван"), "Иван", true),
+            (Some("alice@example.com"), "alice@example.com", true),
+            (Some("alice smith"), "alice smith", true),
+            (Some("gsmolkin"), "gsmolkin", true),
             (None, "billing-api", false),
             (Some(""), "billing-api", false),
         ] {
@@ -651,7 +656,7 @@ mod talos_tests {
             if let Some(user) = issuer {
                 claims["issuedByUser"] = user.into();
             }
-            let (result, client, write) = authenticate_signed_token(claims, &key, &key).await;
+            let (result, client, write) = authenticate_signed_token(claims, &key, &key, true).await;
             assert!(matches!(
                 result.unwrap(),
                 TalosAuth::Authenticated { user_issued } if user_issued == expected_user_issued
@@ -660,6 +665,29 @@ mod talos_tests {
             assert_eq!(client.username, "analyst");
             assert_eq!(client.application_name, expected_name);
             assert_eq!(write, PASSWORD_CHALLENGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_string_issuers_follow_unparseable_credential_policy() {
+        let key = TestKey::generate();
+        // A missing issuer defaults to "", but an explicit non-string fails deserialization.
+        for issuer in [Value::Null, json!(42), json!(true), json!([]), json!({})] {
+            for enabled in [false, true] {
+                let case = format!("issuedByUser={issuer}, fallback={enabled}");
+                let mut claims = billing_claims(&["analyst"]);
+                claims["issuedByUser"] = issuer.clone();
+                let (result, client, write) =
+                    authenticate_signed_token(claims, &key, &key, enabled).await;
+                assert_client_unchanged(&client, "talos", "client-app", &case);
+                if enabled {
+                    assert!(matches!(result, Ok(TalosAuth::Fallback(_))), "{case}");
+                    assert_eq!(write, PASSWORD_CHALLENGE, "{case}");
+                } else {
+                    assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
+                    assert_fatal_response(&write, "28P01", &case);
+                }
+            }
         }
     }
 
@@ -678,6 +706,8 @@ mod talos_tests {
         other_db["resource_access"] = json!({"postgres:inventory": {"roles": ["analyst"]}});
         let mut invalid_issuer = billing_claims(&["analyst"]);
         invalid_issuer["issuedByUser"] = json!("alice\0bob");
+        let mut nul_only = billing_claims(&["analyst"]);
+        nul_only["issuedByUser"] = json!("\0");
 
         for (case, claims, signer) in [
             (
@@ -691,8 +721,10 @@ mod talos_tests {
             ("unsupported role", unsupported, &key),
             ("no matching database", other_db, &key),
             ("NUL in issuer", invalid_issuer, &key),
+            ("NUL-only issuer", nul_only, &key),
         ] {
-            let (result, client, write) = authenticate_signed_token(claims, signer, &key).await;
+            let (result, client, write) =
+                authenticate_signed_token(claims, signer, &key, true).await;
             assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
             assert_client_unchanged(&client, "talos", "client-app", case);
             assert_fatal_response(&write, "28000", case);
