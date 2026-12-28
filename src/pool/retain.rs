@@ -295,6 +295,9 @@ pub fn drain_all_pools() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) use tests::build_auth_test_pool;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -303,6 +306,16 @@ mod tests {
     use crate::config::{Address, PoolMode, User};
     use crate::pool::{Pool, PoolSettings, ServerParameters, ServerPool};
     use dashmap::DashMap;
+
+    pub(crate) fn build_auth_test_pool(db: &str, user: &str) -> ConnectionPool {
+        let mut pool = build_test_connection_pool();
+        pool.settings.db = db.into();
+        pool.settings.user.username = user.into();
+        // A warm parameter cache keeps authentication independent of PostgreSQL.
+        pool.original_server_parameters =
+            Arc::new(tokio::sync::Mutex::new(ServerParameters::admin()));
+        pool
+    }
 
     fn build_test_connection_pool() -> ConnectionPool {
         let server_pool = ServerPool::new(

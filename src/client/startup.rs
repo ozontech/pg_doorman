@@ -772,32 +772,154 @@ mod talos_tests {
     }
 
     #[tokio::test]
-    async fn fallback_returns_the_only_password_response_without_sending_fatal() {
-        for enabled in [false, true] {
+    async fn fallback_to_pam_reuses_single_password_response() {
+        use crate::auth::mocks::{PamStub, PAM_STUB};
+        use crate::pool::retain::build_auth_test_pool;
+
+        enum Expected {
+            RejectedByTalos,
+            RejectedBeforePam,
+            RejectedByPam,
+            AuthenticatedByPam,
+        }
+
+        struct TestCase {
+            name: &'static str,
+            fallback_enabled: bool,
+            pool_user: &'static str,
+            dynamic: bool,
+            pam_service: Option<&'static str>,
+            pam_available: bool,
+            expected: Expected,
+        }
+
+        let working = TestCase {
+            name: "PAM accepted",
+            fallback_enabled: true,
+            pool_user: "alice",
+            dynamic: false,
+            pam_service: Some("test-pam"),
+            pam_available: true,
+            expected: Expected::AuthenticatedByPam,
+        };
+        let packet = password_packet(b"secret\0");
+        for test in [
+            TestCase {
+                name: "fallback disabled",
+                fallback_enabled: false,
+                expected: Expected::RejectedByTalos,
+                ..working
+            },
+            TestCase {
+                name: "PAM unavailable",
+                pam_available: false,
+                expected: Expected::RejectedByPam,
+                ..working
+            },
+            TestCase {
+                name: "PAM unconfigured",
+                pam_service: None,
+                expected: Expected::RejectedBeforePam,
+                ..working
+            },
+            TestCase {
+                name: "dynamic pool",
+                dynamic: true,
+                expected: Expected::RejectedBeforePam,
+                ..working
+            },
+            TestCase {
+                name: "missing static pool for alice",
+                pool_user: "bob",
+                expected: Expected::RejectedBeforePam,
+                ..working
+            },
+            working,
+        ] {
+            let case = test.name;
             let talos = Talos {
                 username: "alice".into(),
-                allow_auth_fallback: enabled,
+                allow_auth_fallback: test.fallback_enabled,
                 ..Talos::default()
             };
             let mut client = ClientIdentifier::new("app", "alice", "billing", "localhost");
             client.hba_md5 = CheckResult::Allow;
-            let packet = password_packet(b"secret\0");
+            client.hba_scram = CheckResult::NotMatched;
             let mut read = packet.as_slice();
             let mut write = Vec::new();
-            let result =
-                Client::try_authenticate_talos(&mut read, &mut write, &mut client, false, &talos)
+            let mut pool = build_auth_test_pool("billing", test.pool_user);
+            // Without PAM, falling through to MD5 would send a second challenge.
+            pool.settings.user.password = "md500000000000000000000000000000000".into();
+            pool.settings.user.auth_pam_service = test.pam_service.map(str::to_owned);
+            let stub = PamStub {
+                pool,
+                dynamic: test.dynamic,
+                available: test.pam_available,
+                calls: Default::default(),
+            };
+            PAM_STUB
+                .scope(stub, async {
+                    let result = Client::try_authenticate_talos(
+                        &mut read,
+                        &mut write,
+                        &mut client,
+                        false,
+                        &talos,
+                    )
                     .await;
-            assert!(read.is_empty());
-            if enabled {
-                assert!(
-                    matches!(result.unwrap(), TalosAuth::Fallback(password) if password == b"secret\0")
-                );
-                assert_eq!(write, PASSWORD_CHALLENGE);
-            } else {
-                assert!(matches!(result, Err(Error::AuthError(_))));
-                assert_fatal_response(&write, "28P01", "fallback disabled");
-            }
-            assert_client_unchanged(&client, "alice", "app", "plain password");
+                    assert!(read.is_empty(), "{case}");
+                    assert_client_unchanged(&client, "alice", "app", case);
+
+                    let (expect_pam_call, expect_success) = match test.expected {
+                        Expected::RejectedByTalos => {
+                            assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
+                            assert_fatal_response(&write, "28P01", case);
+                            assert!(
+                                PAM_STUB.with(|stub| stub.calls.borrow().is_empty()),
+                                "{case}"
+                            );
+                            return;
+                        }
+                        Expected::RejectedBeforePam => (false, false),
+                        Expected::RejectedByPam => (true, false),
+                        Expected::AuthenticatedByPam => (true, true),
+                    };
+
+                    let Ok(TalosAuth::Fallback(password)) = result else {
+                        panic!("{case}: expected Talos fallback");
+                    };
+                    assert_eq!(password, b"secret\0", "{case}");
+                    let outcome = authenticate_with_fallback(
+                        &mut read,
+                        &mut write,
+                        false,
+                        &mut client,
+                        "billing",
+                        "alice",
+                        Some(password),
+                    )
+                    .await;
+                    assert_client_unchanged(&client, "alice", "app", case);
+
+                    let calls = PAM_STUB.with(|stub| stub.calls.take());
+                    if expect_pam_call {
+                        assert_eq!(
+                            calls,
+                            [("test-pam".into(), "alice".into(), "secret".into())],
+                            "{case}"
+                        );
+                    } else {
+                        assert!(calls.is_empty(), "{case}");
+                    }
+                    if expect_success {
+                        outcome.unwrap();
+                        assert_eq!(write, PASSWORD_CHALLENGE, "{case}");
+                    } else {
+                        assert!(matches!(outcome, Err(Error::AuthError(_))), "{case}");
+                        assert_fatal_response(&write, "28P01", case);
+                    }
+                })
+                .await;
         }
     }
 

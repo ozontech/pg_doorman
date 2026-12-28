@@ -16,8 +16,9 @@ use crate::auth::hba::CheckResult;
 use log::{error, info, warn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(test)]
+use self::mocks::{get_pool, is_dynamic_pool, pam_auth};
 use crate::auth::jwt::get_user_name_from_jwt;
-use crate::auth::pam::pam_auth;
 use crate::auth::scram::{
     parse_client_final_message, parse_client_first_message, parse_sasl_initial_response,
     parse_server_secret, prepare_server_final_message, prepare_server_first_response,
@@ -34,10 +35,14 @@ use crate::messages::{
     scram_start_challenge, vec_to_string, wrong_password,
 };
 use crate::pool::{
-    create_dynamic_pool, get_auth_query_state, get_pool, get_pool_config, is_dynamic_pool,
-    ConnectionPool, PoolIdentifier,
+    create_dynamic_pool, get_auth_query_state, get_pool_config, ConnectionPool, PoolIdentifier,
 };
 use crate::server::ServerParameters;
+#[cfg(not(test))]
+use crate::{
+    auth::pam::pam_auth,
+    pool::{get_pool, is_dynamic_pool},
+};
 
 /// Canonicalised set of GUC names the operator put under
 /// `general.startup_parameters` / `pool.startup_parameters` /
@@ -1123,6 +1128,6 @@ where
 }
 
 #[cfg(test)]
-mod mocks;
+pub(crate) mod mocks;
 #[cfg(test)]
 mod tests;
