@@ -204,8 +204,8 @@ struct TalosClaims {
     default_claims: RegisteredClaims, // https://tools.ietf.org/html/rfc7519#page-9
     #[serde(rename = "clientId")]
     client_id: String,
-    #[serde(default, rename = "issuedByUser")]
-    iss_by_user: String,
+    #[serde(rename = "issuedByUser")]
+    iss_by_user: Option<String>, // Option for null handling
     #[serde(rename = "resource_access")]
     resource_access: HashMap<String, TalosClaimsRoles>,
 }
@@ -252,7 +252,7 @@ impl TalosClaims {
         }
 
         // sanity
-        if self.iss_by_user.contains('\0') {
+        if self.iss_by_user.as_deref().is_some_and(|s| s.contains('\0')) {
             return Err(Error::JWTValidate(
                 "Token `issuedByUser` claim contains a null character".into(),
             ));
@@ -334,11 +334,11 @@ fn authorize_talos_claims(
     claim.validate()?;
 
     // user-issued token must match the supplied username from protocol
-    if !claim.iss_by_user.is_empty() && username != claim.iss_by_user {
-        return Err(Error::AuthError(
-            format!("Username {username:?} does not match issuedByUser {:?} from Token",
-            claim.iss_by_user)
-        ))
+    let iss_by_user = claim.iss_by_user.unwrap_or_default();
+    if !iss_by_user.is_empty() && username != iss_by_user {
+        return Err(Error::AuthError(format!(
+            "Username {username:?} does not match issuedByUser {iss_by_user:?} from Token"
+        )));
     }
 
     let mut string_roles = vec![];
@@ -362,7 +362,7 @@ fn authorize_talos_claims(
         role: max_role,
         client_id: claim.client_id,
         valid_until: claim.default_claims.expiration.unwrap(),
-        iss_by_user: claim.iss_by_user,
+        iss_by_user,
     })
 }
 
@@ -453,7 +453,7 @@ mod tests {
             },
             client_id: "test-client".to_string(),
             resource_access: HashMap::new(),
-            iss_by_user: String::new(),
+            iss_by_user: None,
         };
         assert!(valid_claims.validate().is_ok());
 
@@ -465,7 +465,7 @@ mod tests {
             },
             client_id: "test-client".to_string(),
             resource_access: HashMap::new(),
-            iss_by_user: String::new(),
+            iss_by_user: None,
         };
         assert!(expired_claims.validate().is_err());
 
@@ -478,7 +478,7 @@ mod tests {
             },
             client_id: "test-client".to_string(),
             resource_access: HashMap::new(),
-            iss_by_user: String::new(),
+            iss_by_user: None,
         };
         assert!(not_yet_valid_claims.validate().is_err());
 
@@ -490,7 +490,7 @@ mod tests {
             },
             client_id: "test-client".to_string(),
             resource_access: HashMap::new(),
-            iss_by_user: String::new(),
+            iss_by_user: None,
         };
         assert!(missing_expiration_claims.validate().is_err());
     }
@@ -514,7 +514,7 @@ mod tests {
             default_claims: Default::default(),
             client_id: "client-id".to_string(),
             resource_access: HashMap::new(),
-            iss_by_user: String::new(),
+            iss_by_user: None,
         };
         claims.resource_access.insert(
             "postgres.stg:database-1".to_string(),
@@ -564,7 +564,7 @@ mod tests {
             },
             client_id: "client-id".into(),
             resource_access: HashMap::new(),
-            iss_by_user: String::new(),
+            iss_by_user: None,
         };
         let token = key.sign(expired, key.kid());
         let result = extract_talos_token("talos", &token, &databases).await;
@@ -628,10 +628,10 @@ mod tests {
     #[tokio::test]
     async fn service_token_does_not_require_username_to_match_client_id() {
         let key = TestKey::generate();
-        for issuer in [None, Some("")] {
+        for issuer in [None, Some(Value::Null), Some(json!(""))] {
             let mut claims = billing_claims(&["read_only"]);
-            if let Some(value) = issuer {
-                claims["issuedByUser"] = json!(value);
+            if let Some(value) = &issuer {
+                claims["issuedByUser"] = value.clone();
             }
             let result = extract_with_keys("alice", claims, &key, &key).await;
             let ExtractTalosTokenResult::ValidToken(token) = result else {

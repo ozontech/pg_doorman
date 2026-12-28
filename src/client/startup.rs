@@ -689,10 +689,30 @@ mod talos_tests {
     }
 
     #[tokio::test]
+    async fn explicit_null_issuer_authenticates_as_service_token() {
+        let key = TestKey::generate();
+        for enabled in [true, false] {
+            let case = format!("issuedByUser=null, fallback={enabled}");
+            let mut claims = billing_claims(&["analyst"]);
+            claims["issuedByUser"] = Value::Null;
+            let (result, client, write) =
+                authenticate_signed_token("talos", claims, &key, &key, enabled).await;
+            assert!(
+                matches!(result, Ok(TalosAuth::Authenticated { user_issued: false })),
+                "{case}"
+            );
+            assert!(client.is_talos, "{case}");
+            assert_eq!(client.username, "analyst", "{case}");
+            assert_eq!(client.application_name, "billing-api", "{case}");
+            assert_eq!(write, PASSWORD_CHALLENGE, "{case}");
+        }
+    }
+
+    #[tokio::test]
     async fn non_string_issuers_follow_unparseable_credential_policy() {
         let key = TestKey::generate();
-        // A missing issuer defaults to "", but an explicit non-string fails deserialization.
-        for issuer in [Value::Null, json!(42), json!(true), json!([]), json!({})] {
+        // Non-null values must still be strings.
+        for issuer in [json!(42), json!(true), json!([]), json!({})] {
             for enabled in [false, true] {
                 let case = format!("issuedByUser={issuer}, fallback={enabled}");
                 let mut claims = billing_claims(&["analyst"]);
