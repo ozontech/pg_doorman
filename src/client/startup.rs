@@ -848,6 +848,64 @@ mod talos_tests {
     }
 
     #[tokio::test]
+    async fn talos_requires_explicit_md5_or_scram_allow() {
+        use CheckResult::{Allow, Deny, NotMatched, Trust};
+
+        let packet = password_packet(b"secret\0");
+        let scram_decisions = [Allow, Trust, Deny, NotMatched];
+        for (md5, expected_attempts) in [
+            (Allow, [true, true, true, true]),
+            (Trust, [true, false, false, false]),
+            (Deny, [true, false, false, false]),
+            (NotMatched, [true, false, false, false]),
+        ] {
+            for (scram, attempt) in scram_decisions.into_iter().zip(expected_attempts) {
+                for allow_auth_fallback in [false, true] {
+                    let case =
+                        format!("md5={md5:?}, scram={scram:?}, fallback={allow_auth_fallback}");
+                    let talos = Talos {
+                        allow_auth_fallback,
+                        ..Talos::default()
+                    };
+                    let mut client = ClientIdentifier::new("app", "talos", "billing", "localhost");
+                    client.hba_md5 = md5;
+                    client.hba_scram = scram;
+                    let mut read = packet.as_slice();
+                    let mut write = Vec::new();
+                    let result = Client::try_authenticate_talos(
+                        &mut read,
+                        &mut write,
+                        &mut client,
+                        false,
+                        &talos,
+                    )
+                    .await;
+
+                    assert_client_unchanged(&client, "talos", "app", &case);
+                    if !attempt {
+                        assert!(matches!(result, Ok(TalosAuth::Skipped)), "{case}");
+                        assert_eq!(read, packet, "{case}");
+                        assert!(write.is_empty(), "{case}");
+                        continue;
+                    }
+
+                    assert!(read.is_empty(), "{case}");
+                    if allow_auth_fallback {
+                        assert!(
+                            matches!(result, Ok(TalosAuth::Fallback(body)) if body == b"secret\0"),
+                            "{case}"
+                        );
+                        assert_eq!(write, PASSWORD_CHALLENGE, "{case}");
+                    } else {
+                        assert!(matches!(result, Err(Error::AuthError(_))), "{case}");
+                        assert_fatal_response(&write, "28P01", &case);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn admin_always_skips_talos_without_consuming_the_password() {
         for username in ["alice", "*"] {
             for allow_auth_fallback in [false, true] {
