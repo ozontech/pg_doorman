@@ -10,9 +10,7 @@ If you operate inside Ozon's Talos identity stack, this is the integration. Outs
 2. PgDoorman reads the `kid` field from the JWT header and looks up the matching public key in `talos.keys`.
 3. The token is verified (RS256, `exp`, `nbf`). If the token contains a nonempty `issuedByUser` claim, its value must exactly match the username supplied by the client, including case.
 4. PgDoorman walks `resource_access` keys, splits each on `:`, and matches the part **after the colon** against `talos.databases`. So a key like `"postgres.stg:billing"` matches the `billing` database. The roles from every matching entry are collected; the highest wins (`owner` > `read_write` > `read_only` > `analyst`).
-5. The connection is authenticated against a pool user named after the role: `owner`, `read_write`, `read_only` or `analyst`. That user **must** exist in the pool.
-
-The client identity (`clientId` from the token) is preserved in `application_name` and audit logs.
+5. PgDoorman tries pool users in order — `<clientId>`, `srv-<clientId>`, `srv-<service>`, then the highest role. A nonempty `issuedByUser` skips personal and service pools and selects the highest role directly.
 
 ## Configuration
 
@@ -101,6 +99,8 @@ See [Overview](overview.md#dispatch-order).
 ## Caveats
 
 - If you change `talos.username`, update client connections and any HBA rules that name the old user.
+- With `talos.username = "*"`, PgDoorman requests a plaintext password from every client eligible for Talos. Without TLS, password or token can be exposed. Use `hostssl` in [HBA](hba.md) to require TLS for these connections.
 - The role-to-user mapping is fixed: `owner`, `read_write`, `read_only`, `analyst`. Custom role names need code changes.
 - Multiple roles in the same `resource_access` entry collapse to the maximum. There is no "deny" semantics.
 - Public keys are loaded once at startup and reloaded on `SIGHUP`.
+- PgDoorman sets `application_name` to the nonempty `issuedByUser` or otherwise to `clientId`. To show the issuer in `pg_stat_activity`, set `sync_server_parameters: true` and leave `startup_parameters.application_name` unset.
