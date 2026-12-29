@@ -100,6 +100,56 @@ Feature: Server-side TLS connections
     Then session "s1" should receive DataRow with "1"
     When we close session "s1"
 
+  @server-tls-idle
+  Scenario Outline: An idle TLS backend stays connected until terminated in <mode> mode
+    Given PostgreSQL started with options "-c ssl=on -c ssl_cert_file=${PG_SSL_CERT} -c ssl_key_file=${PG_SSL_KEY}" and pg_hba.conf:
+      """
+      hostssl all all 127.0.0.1/32 trust
+      hostnossl all all 127.0.0.1/32 trust
+      """
+    And fixtures from "tests/fixture.sql" applied
+    And pg_doorman started with config:
+      """
+      [general]
+      host = "127.0.0.1"
+      port = ${DOORMAN_PORT}
+      admin_username = "admin"
+      admin_password = "admin"
+      server_tls_mode = "require"
+      pg_hba.content = "host all all 127.0.0.1/32 trust"
+
+      [pools.example_db]
+      server_host = "127.0.0.1"
+      server_port = ${PG_PORT}
+      pool_mode = "<mode>"
+
+      [[pools.example_db.users]]
+      username = "example_user_1"
+      password = ""
+      pool_size = 1
+
+      [[pools.example_db.users]]
+      username = "postgres"
+      password = ""
+      pool_size = 1
+      """
+    When we create session "idle" to pg_doorman as "example_user_1" with password "" and database "example_db"
+    And we send SimpleQuery "<setup>" to session "idle" and store response
+    And we send SimpleQuery "SELECT pg_backend_pid()" to session "idle" and store backend_pid as "before"
+    # Cross the 100 ms threshold that arms the idle backend monitor.
+    And we sleep for 250 milliseconds
+    And we send SimpleQuery "SELECT pg_backend_pid()" to session "idle" and store backend_pid as "after"
+    Then named backend_pid "after" from session "idle" is same as "before"
+    When we create session "killer" to pg_doorman as "postgres" with password "" and database "example_db"
+    And we terminate backend "after" from session "idle" via session "killer"
+    Then session "idle" should receive ErrorResponse with SQLSTATE "08006"
+    And session "idle" should close without another message
+
+    Examples:
+      | mode        | setup    |
+      | session     | SELECT 1 |
+      | transaction | BEGIN    |
+
   @server-tls-require-no-ssl
   Scenario: require mode fails when server has ssl=off
     Given PostgreSQL started with pg_hba.conf:

@@ -285,19 +285,10 @@ where
             return result.map(NextClientMessage::Message);
         }
 
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut read_fut => {
-                    return result.map(NextClientMessage::Message);
-                }
-                _ = server.server_readable() => {
-                    if server.check_server_alive() {
-                        continue;
-                    }
-                    return Ok(NextClientMessage::ServerDead);
-                }
-            }
+        tokio::select! {
+            biased;
+            result = &mut read_fut => result.map(NextClientMessage::Message),
+            _ = server.server_readable() => Ok(NextClientMessage::ServerDead),
         }
     }
 
@@ -1160,7 +1151,7 @@ where
                                     );
                                     server
                                         .mark_bad("server closed while client idle in transaction");
-                                    let _ = error_response(
+                                    let _ = error_response_terminal(
                                         &mut self.write,
                                         "server closed the connection unexpectedly while client was idle in transaction",
                                         "08006",

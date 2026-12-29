@@ -503,6 +503,24 @@ pub async fn verify_error_response_with_sqlstate(
     );
 }
 
+#[then(regex = r#"^session "([^"]+)" should close without another message$"#)]
+pub async fn verify_terminal_close(world: &mut DoormanWorld, session_name: String) {
+    use std::io::ErrorKind;
+
+    let conn = super::helpers::get_session(&mut world.named_sessions, &session_name);
+    let err = tokio::time::timeout(std::time::Duration::from_secs(2), conn.read_message())
+        .await
+        .expect("timed out waiting for connection close")
+        .expect_err("unexpected message after terminal ErrorResponse");
+    assert!(
+        matches!(
+            err.kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+        ),
+        "unexpected read error: {err}"
+    );
+}
+
 /// Extract the SQLSTATE (`C` field) from a PostgreSQL ErrorResponse body.
 fn extract_error_code(data: &[u8]) -> Option<String> {
     let mut i = 0;

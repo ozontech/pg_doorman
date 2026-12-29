@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{Buf, BufMut, BytesMut};
+use futures::FutureExt;
 use log::{error, info, warn};
 use lru::LruCache;
 use tokio::io::{AsyncReadExt, BufReader};
@@ -294,34 +295,15 @@ impl Server {
         self.bad = true;
     }
 
-    /// Returns a future that completes when the server socket becomes readable.
-    /// Between queries in a transaction, the read buffer is empty (everything was read
-    /// up to ReadyForQuery), so readable on the underlying socket correctly
-    /// reflects new data from the server (e.g., FATAL after idle_in_transaction_session_timeout).
+    /// Wait for a backend message, EOF or an I/O error while the client is idle.
     pub async fn server_readable(&self) {
-        let _ = self.stream.readable().await;
+        self.stream.readable().await;
     }
 
-    /// Verify that server_readable() readiness is genuine, not spurious.
-    /// Returns true if the connection is alive (WouldBlock = no real data).
-    /// Returns false if the server sent data or closed the connection (dead).
+    /// Non-blocking snapshot of the same idle check. A healthy idle backend
+    /// has no pending PostgreSQL messages and its read is still pending.
     pub fn check_server_alive(&self) -> bool {
-        if self.stream.with_inner(|stream| stream.is_tls()) {
-            // For TLS connections, readable() fires on raw TCP socket readiness.
-            // Calling try_read() on the raw socket would consume bytes that the
-            // TLS layer hasn't processed, corrupting the session.
-            //
-            // On an idle PostgreSQL connection, the raw socket should never become
-            // readable (PostgreSQL does not send unsolicited data, and TLS
-            // renegotiation is disabled since PG14). If readable() fired, the
-            // server disconnected or sent an error — treat as dead.
-            return false;
-        }
-        let mut buf = [0u8; 1];
-        matches!(
-            self.stream.with_inner(|stream| stream.try_read(&mut buf)),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
-        )
+        self.server_readable().now_or_never().is_none()
     }
 
     /// Server & client are out of sync, we must discard this connection.
